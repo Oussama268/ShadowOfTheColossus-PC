@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.75-opt15 — 2026-11-15
+- **Inclui tudo do repositório principal das versões v0.74.2 e v0.75** (som sem os módulos do console, página Som).
+- **Engasgos ao entrar numa área nova:** um desenho usa 4 ou 5 texturas de 50 a 70 MB de uma vez, e cada uma recebia
+  um buffer de envio recém-alocado; a primeira escrita em memória nova falha página por página (196 MB: 83 ms e 22 mil
+  falhas de página; com buffers já guardados: 16 ms e nenhuma). PCs com 12 GB de RAM ou mais agora guardam 768 MiB
+  desses buffers (256 MiB abaixo disso; `SOTC_STAGING_LARGE_KEEP_MB`). Custa de 200 a 500 MB de RAM a mais.
+- **Rajadas de geometria:** ao carregar uma área, um quadro envia de 120 a 230 MB em centenas de pedaços pequenos, que
+  eram copiados um a um na thread de desenho (cerca de 60 ms). Envios de 256 KiB ou mais agora são copiados pelas
+  threads de cópia enquanto a thread de desenho segue com o quadro (`SOTC_BUF_ASYNC_KB`, 0 desliga).
+- **Colosso 6:** uma cópia de profundidade entre dois formatos com número de camadas diferente era inválida; agora
+  passa pelo buffer. A validação do Vulkan fica limpa nos 16 colossos e num percurso inteiro.
+- Desempenho (RTX 3060 Laptop, percurso): quadros acima de 100 ms de cerca de 5,5 para cerca de 2 por execução; pior
+  quadro de cerca de 140 para cerca de 110 ms; FPS igual (51 a 54). Colossos 3 / 13 / 6: 46,2 / 43,6 / 56,5 FPS.
+- O cache de shaders é refeito na primeira abertura, então a primeira sessão engasga mais.
+
 ## 0.75 — 2026-11-12
 - 🔊 **Som sem os módulos do console: os arquivos do PS4 deixam de ser obrigatórios** (Oussama268, a partir do HayatoG/tlg_pc, GPL-2.0): quando faltam o `libSceNgs2.sprx` e o `libSceUlt.sprx`, um mixer NGS2 embutido toca o som do jogo (ATRAC9 pela LibAtrac9). **Ele é o padrão para todos**; quem preferir o som do firmware marca "Usar os módulos de som do meu console" em Jogo e saves. No teste, som normal e o mesmo FPS nos dois casos (69,7 com o mixer, 69,5 com os módulos). `SOTC_NGS2=native` volta ao comportamento antigo.
 - 🎧 **Aba Som no lançador:** saída em **Estéreo 2.0**, **Surround 5.1**, **Surround 7.1** ou Automático (o jogo mistura em 7.1; no 2.0 e no 5.1 o próprio port faz a mistura, coeficientes ITU, sem estourar), graves do subwoofer no estéreo, escolha do **dispositivo de som** (fone, TV, caixas) sem mudar o padrão do Windows, **volume até 500%** (também no menu do jogo, F10; picos suavizados) e o motor de som. `SOTC_AUDIO_CHANNELS`, `SOTC_AUDIO_LFE`, `SOTC_AUDIO_DEVICE`.
