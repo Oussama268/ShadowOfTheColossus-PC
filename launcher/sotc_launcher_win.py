@@ -48,7 +48,7 @@ CONFIG_FILE = CONFIG_DIR / 'launcher_settings.json'
 from sotc_modes import GAMES  # noqa: E402
 GAME_ID = 'CUSA08809'
 SYS_MODULES = ('libSceUlt.sprx', 'libSceNgs2.sprx')
-VERSION = '0.75-opt15'
+VERSION = '0.76.2'
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -3471,8 +3471,15 @@ class Launcher(sotc_search.SearchMixin, sotc_pad.PadMixin):
         self.stopping = False
         self.output.put((code,))
 
-    # Quick settings the in-game menu may have changed (it writes them to the settings file).
-    LIVE_KEYS = ('fps_mode', 'framegen', 'textures', 'shadow_reuse', 'volume', 'upscaler', 'sharpness', 'rumble')
+    # Settings the in-game menu (F1) may have changed: it writes them to the settings file, the ones
+    # read at start for the next start (bbport_overlay.cpp BuildItems).
+    LIVE_KEYS = ('fps_mode', 'framegen', 'textures', 'shadow_reuse', 'volume', 'upscaler', 'sharpness', 'rumble',
+                 'fullscreen', 'show_fps', 'output_res', 'dlss_mode', 'dlss_sharpen', 'neo', 'hdr', 'af16',
+                 'present_mode', 'fx_fog', 'fx_vignette', 'fx_ssao', 'fx_motionblur', 'fps_dynamic', 'fg_mult',
+                 'fg_hudless', 'vram_use', 'grass_detail', 'grass_distance', 'grass_height', 'weed_distance',
+                 'weed_height', 'grass_shadows', 'grass_fade', 'audio_channels', 'audio_lfe', 'sound_firmware',
+                 'mouse', 'mouse_sens', 'mouse_invert', 'button_icons', 'ui_language', 'language', 'skip_logos',
+                 'skip_film', 'play_mode', 'debug_menu', 'debug_watch', 'dlss_compare')
 
     def reload_live_settings(self):
         saved = load_json(CONFIG_FILE, {})
@@ -3780,6 +3787,11 @@ def main():
         sys.exit(0)
     settings = load_settings()
     LANG = settings.get('ui_language') or windows_language()
+    # sotc: other launchers (RecompLauncher, PR #439) hand the player's game folder over in
+    # SOTC_GAME_DIR; it is used when the launcher has no valid game folder of its own.
+    handed = os.environ.get('SOTC_GAME_DIR', '')
+    if handed and not (Path(settings['game_dir'] or '.') / 'eboot.bin').is_file() and (Path(handed) / 'eboot.bin').is_file():
+        settings['game_dir'] = handed
     if '--play' in args and (Path(settings['game_dir'] or '.') / 'eboot.bin').is_file():
         sys.exit(play_without_window(settings))
     try:
