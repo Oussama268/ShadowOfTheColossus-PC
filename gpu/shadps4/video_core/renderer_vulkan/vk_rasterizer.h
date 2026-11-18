@@ -273,7 +273,7 @@ private:
     void ResetBindings(bool is_compute);
     void CaptureTextures();
     static bool TaaOff(); ///< sotc: DLSS on or SOTC_TAA_OFF=1, vk_rasterizer.cpp
-    u32 CompositeUiIndex(); ///< sotc: which of the composite's two images is the UI layer
+    u32 CompositeUiIndex(VideoCore::ImageId first_id); ///< sotc: which of the composite's two images is the UI layer
     void MaybeDumpImages(u64 pgm_hash);
     void FlushPeriodic();
     u64 commands_tick{};
