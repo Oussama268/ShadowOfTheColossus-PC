@@ -3837,6 +3837,10 @@ bool Rasterizer::BindVisDirect(VAddr address, u64 size, u64 alignment,
     push_data.AddOffset(binding.buffer, adjust);
     buffer_infos.emplace_back(span.buffer, offset_aligned, size + adjust);
     vis_copies.push_back({address, size, span.buffer, span.offset});
+    {
+        std::scoped_lock lock{vis_ranges_mutex};
+        vis_ranges += decltype(vis_ranges)::interval_type::right_open(address, address + size);
+    }
     texture_cache.InvalidateMemoryFromGPU(address, size);
     SotcStats::vis_direct_binds.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -3871,13 +3875,13 @@ void Rasterizer::AfterVisDirect() {
     };
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &copied});
     vis_copies.clear();
-    SotcStats::vis_label_pending = true;
+    SotcStats::vis_tick.store(scheduler.CurrentTick(), std::memory_order_release);
 }
 
 // sotc: the final composite samples the UI layer and the scene: UI first in the base game's
 // shader, scene first in the PS4 Pro one (0x9e6767fc). The UI layer is the output-size sRGB image.
-u32 Rasterizer::CompositeUiIndex() {
-    const auto& first = texture_cache.GetImage(image_bindings[0].first);
+u32 Rasterizer::CompositeUiIndex(VideoCore::ImageId first_id) {
+    const auto& first = texture_cache.GetImage(first_id);
     return first.info.pixel_format == vk::Format::eR16G16B16A16Sfloat ? 1 : 0;
 }
 
@@ -4206,13 +4210,83 @@ bool Rasterizer::DepthSampledAsAttachment(VideoCore::ImageId image_id, const Vid
 }
 
 void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
+    bind_stage_compute = stage.sw_stage == Shader::SwStage::Compute; // sotc: DepthSampledAsAttachment
     const auto texture_lock = texture_cache.BatchLock(); // sotc: one lock for the pass
     image_bindings.clear();
     const u32 first_image_idx = image_infos.size();
     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
     boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
 
-    for (const auto& image_desc : stage.images) {
+    // sotc: BbToggle::DrawBindMemo (TexBindMemo), the BindTextures part of Lukto02's PR #308 (as
+    // in Lucas-blip-png's fork, f0fd2a5; left out of 732cb37). A stage of plain images (no
+    // descriptor array, no mip fallback) looks its resolved bindings up by its exact T# set; a
+    // hit replays them (ReplayTexBindMemo) in place of the first pass below, which then has no
+    // images to resolve. SOTC_DRAW_MEMO=0 switches it off.
+    std::array<VideoCore::ImageId, Shader::NUM_IMAGES> bind_ids; // each binding after the 2nd pass
+    std::array<bool, Shader::NUM_IMAGES> bind_storage;
+    u32 num_binds = 0;
+    std::array<AmdGpu::Image, MemoMaxImages> memo_sharps;
+    std::array<VideoCore::ImageId, MemoMaxImages> memo_pre_ids{};
+    TexBindMemo* memo = nullptr;
+    bool replayed = false;
+    bool memo_impure = false; // a binding depended on more than the T# bytes: do not remember
+    if (DrawBindMemoOn() && stage.images.size() <= MemoMaxImages && !stage.images.empty()) {
+        u64 hash = reinterpret_cast<uintptr_t>(&stage) * 0x9E3779B97F4A7C15ULL;
+        u32 n = 0;
+        bool plain = true;
+        for (const auto& image_desc : stage.images) {
+            if (image_desc.array_size != 0 ||
+                image_desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
+                plain = false;
+                break;
+            }
+            memo_sharps[n] = image_desc.GetSharp(stage);
+            std::array<u64, 4> words;
+            std::memcpy(words.data(), &memo_sharps[n], sizeof(words));
+            hash = (hash ^ words[0]) * 0xC2B2AE3D27D4EB4FULL;
+            hash = (hash ^ words[1]) * 0x165667B19E3779F9ULL;
+            hash = (hash ^ words[2]) * 0x27D4EB2F165667C5ULL;
+            hash = (hash ^ words[3]) * 0x9E3779B97F4A7C15ULL;
+            hash ^= hash >> 29;
+            ++n;
+        }
+        if (plain) {
+            if (!tex_bind_memos) {
+                tex_bind_memos.reset(static_cast<TexBindMemo*>(
+                    std::calloc(NumTexBindMemos, sizeof(TexBindMemo))));
+            }
+            memo = &tex_bind_memos[hash % NumTexBindMemos];
+            const bool key_hit = memo->stage == &stage && memo->count == n &&
+                                 std::memcmp(memo->sharps.data(), memo_sharps.data(),
+                                             n * sizeof(AmdGpu::Image)) == 0;
+            if (key_hit && TexBindMemoFresh(*memo)) {
+                replayed = ReplayTexBindMemo(stage, *memo, memo_sharps.data(),
+                                             image_descriptor_array_sizes, bind_ids, bind_storage,
+                                             num_binds);
+            }
+            if (SotcStats::kFpsLog) { // sotc: read only by the SOTC_FPS printer (sotc_stats.h)
+                (replayed ? SotcStats::bind_memo_hits : SotcStats::bind_memo_misses)
+                    .fetch_add(1, std::memory_order_relaxed);
+                if (!replayed) {
+                    // Why: another stage / T# set in the slot, the GPU-modified epoch moved, an
+                    // image's address generation moved, or the replay itself asked for a re-bind.
+                    auto& cause = !key_hit ? SotcStats::tbm_miss_key
+                                  : memo->gpu_epoch != VideoCore::gpu_modified_epoch.load(
+                                                           std::memory_order_relaxed)
+                                      ? SotcStats::tbm_miss_epoch
+                                  : !TexBindMemoFresh(*memo) ? SotcStats::tbm_miss_gen
+                                                             : SotcStats::tbm_miss_replay;
+                    cause.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        } else if (SotcStats::kFpsLog) {
+            SotcStats::tbm_not_plain.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    static const Shader::ImageResourceList no_images;
+    const Shader::ImageResourceList& first_pass_images = replayed ? no_images : stage.images;
+
+    for (const auto& image_desc : first_pass_images) {
         const auto tsharp = image_desc.GetSharp(stage);
         if (image_desc.array_size != 0) {
             // dynamic_tsharp_array_size (from Pink-shadPS4): one binding per table element, then a
@@ -4332,6 +4406,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                         "data_format={}, num_format={}",
                         tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
                         static_cast<u32>(num_fmt));
+            memo_impure = true; // the mapping can change without the T# changing
             // sotc: an empty slot is still written with the type of its layout binding (a
             // storage image slot written as a sampled image is invalid: validation error
             // VUID-VkWriteDescriptorSet-descriptorType-00319, seen on compute shaders).
@@ -4367,6 +4442,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 const SotcStats::SplitTimer find_split{SotcStats::SplitTexFind};
                 image_id = texture_cache.FindImage(desc);
             }
+            if (memo && image_bindings.size() <= MemoMaxImages) {
+                memo_pre_ids[image_bindings.size() - 1] = image_id;
+            }
             auto* image = &texture_cache.GetImage(image_id);
             if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                 // If this image has an associated depth image, it's a stencil attachment.
@@ -4386,6 +4464,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     }
 
     // Second pass to re-bind images that were updated after binding
+    bool rebind_seen = false;
     for (auto& [image_id, desc] : image_bindings) {
         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
@@ -4396,6 +4475,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 old_image.binding.needs_rebind) {
                 old_image.binding = {};
                 image_id = texture_cache.FindImage(desc);
+                rebind_seen = true;
             }
 
             bound_images.emplace_back(image_id);
@@ -4456,6 +4536,62 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                                      image.backing->state.layout);
             image_info_images[image_infos.size() - 1] = image_id;
         }
+        bind_ids[num_binds] = image_id;
+        bind_storage[num_binds] = is_storage;
+        ++num_binds;
+    }
+    // sotc: remember what this stage's set resolved to (plain stages only, see above).
+    if (memo && !replayed && !memo_impure && !rebind_seen &&
+        image_bindings.size() == stage.images.size()) {
+        // Only images FindImage matched as a whole: an overlap resolution depends on more than
+        // the registry (idle ticks, what is bound) and is made again each time.
+        // Storage bindings are made again as well: a writer's lookup frees the mip tails over it.
+        for (u32 k = 0; k < image_bindings.size(); ++k) {
+            if (image_bindings[k].second.type != VideoCore::TextureCache::BindingType::Texture) {
+                memo_impure = true;
+                break;
+            }
+            if (memo_pre_ids[k] &&
+                !texture_cache.FoundExactly(memo_pre_ids[k], image_bindings[k].second)) {
+                memo_impure = true;
+                break;
+            }
+        }
+    }
+    if (memo && !replayed && !memo_impure && !rebind_seen &&
+        image_bindings.size() == stage.images.size()) {
+        memo->stage = &stage;
+        memo->gpu_epoch = VideoCore::gpu_modified_epoch.load(std::memory_order_relaxed);
+        memo->count = static_cast<u32>(stage.images.size());
+        std::memcpy(memo->sharps.data(), memo_sharps.data(),
+                    memo->count * sizeof(AmdGpu::Image));
+        for (u32 k = 0; k < memo->count; ++k) {
+            const auto& found = image_bindings[k].second;
+            auto& b = memo->bindings[k];
+            b = {.image_id = memo_pre_ids[k], .view_info = found.view_info, .type = found.type};
+            if (b.image_id) {
+                b.addr = found.info.guest_address;
+                b.addr_gen = texture_cache.FindGeneration(b.addr);
+                if (found.rebase_mip != 0 && VideoCore::MipTailMode() != 0) {
+                    b.other_addr = found.other_info ? found.other_info->guest_address : 0;
+                    b.other_gen = b.other_addr ? texture_cache.FindGeneration(b.other_addr) : 0;
+                }
+                // sotc: BbToggle::TexBindFastPath: what the second pass just gave this binding
+                // (image_infos holds one entry per image binding of a plain stage, in order).
+                const auto final_id = image_bindings[k].first;
+                const u32 info_idx = first_image_idx + k;
+                if (final_id && info_idx < image_infos.size() &&
+                    found.type == VideoCore::TextureCache::BindingType::Texture) {
+                    const auto& image = texture_cache.PeekImage(final_id);
+                    const bool special = (image.binding.force_general || image.binding.is_target) &&
+                                         !image.info.props.is_depth;
+                    b.bound_id = final_id;
+                    b.backing = image.backing;
+                    b.view = image_infos[info_idx].imageView;
+                    b.fast = !special && b.view;
+                }
+            }
+        }
     }
 
     // sotc: TakeHudless: the final composite samples the UI layer (an sRGB render target) and the
@@ -4466,12 +4602,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         const char* v = std::getenv("SOTC_FG_HUDLESS");
         return v && v[0] == '1';
     }();
-    if (hudless_on && stage.sw_stage == Shader::SwStage::Fragment && image_bindings.size() == 2 &&
-        image_bindings[0].first && image_bindings[1].first &&
-        FrameGen::Current() != FrameGen::Mode::Off) {
-        const u32 ui_i = CompositeUiIndex();
-        const auto& ui = texture_cache.GetImage(image_bindings[ui_i].first);
-        const auto& scene = texture_cache.GetImage(image_bindings[ui_i ^ 1].first);
+    if (hudless_on && stage.sw_stage == Shader::SwStage::Fragment && num_binds == 2 &&
+        bind_ids[0] && bind_ids[1] && FrameGen::Current() != FrameGen::Mode::Off) {
+        const u32 ui_i = CompositeUiIndex(bind_ids[0]);
+        const auto& ui = texture_cache.GetImage(bind_ids[ui_i]);
+        const auto& scene = texture_cache.GetImage(bind_ids[ui_i ^ 1]);
         if (ui.usage.render_target && ui.info.pixel_format == vk::Format::eR8G8B8A8Srgb &&
             scene.info.pixel_format == vk::Format::eR16G16B16A16Sfloat) {
             hudless_ui_info = static_cast<s32>(first_image_idx + ui_i);
@@ -4486,7 +4621,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         static std::unordered_set<std::string> seen;
         std::string line = fmt::format("{:#x}", stage.pgm_hash);
         {
-            for (const auto& [id, desc] : image_bindings) {
+            for (u32 k = 0; k < num_binds; ++k) {
+                const auto id = bind_ids[k];
                 if (!id) {
                     line += " [none]";
                     continue;
@@ -4501,23 +4637,21 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             std::fprintf(stderr, "SOTC DLSS PROBE: shader %#llx -> %s %ux%u, %zu images:%s\n",
                          static_cast<unsigned long long>(stage.pgm_hash),
                          vk::to_string(out.info.pixel_format).c_str(), out.info.size.width,
-                         out.info.size.height, image_bindings.size(), line.c_str());
+                         out.info.size.height, static_cast<size_t>(num_binds), line.c_str());
         }
     }
 
     // sotc: DLSS super resolution: the game's final composite samples the UI layer (an sRGB render
     // target) and the tonemapped fp16 scene, nothing else, into a video out surface.
     if (Dlssg::SuperResolution() && stage.sw_stage == Shader::SwStage::Fragment &&
-        image_bindings.size() == 2 && image_bindings[0].first && image_bindings[1].first &&
-        cb_descs[0].first) {
-        const u32 ui_i = CompositeUiIndex();
-        const auto& ui = texture_cache.GetImage(image_bindings[ui_i].first);
-        const auto& scene = texture_cache.GetImage(image_bindings[ui_i ^ 1].first);
+        num_binds == 2 && bind_ids[0] && bind_ids[1] && cb_descs[0].first) {
+        const u32 ui_i = CompositeUiIndex(bind_ids[0]);
+        const auto& ui = texture_cache.GetImage(bind_ids[ui_i]);
+        const auto& scene = texture_cache.GetImage(bind_ids[ui_i ^ 1]);
         if (texture_cache.GetImage(cb_descs[0].first).usage.vo_surface &&
             ui.usage.render_target && ui.info.pixel_format == vk::Format::eR8G8B8A8Srgb &&
             scene.info.pixel_format == vk::Format::eR16G16B16A16Sfloat) {
-            Dlssg::NoteComposite(image_bindings[ui_i ^ 1].first, image_bindings[ui_i].first,
-                                 texture_cache);
+            Dlssg::NoteComposite(bind_ids[ui_i ^ 1], bind_ids[ui_i], texture_cache);
             NoteUiShadow();
             static bool logged = false;
             if (!std::exchange(logged, true)) {
@@ -4530,14 +4664,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     // sotc: DLSS super resolution: the game's final composite samples the UI layer (an sRGB render
     // target) and the tonemapped fp16 scene, nothing else, into a video out surface.
     if (Dlssg::SuperResolution() && stage.sw_stage == Shader::SwStage::Fragment &&
-        image_bindings.size() == 2 && image_bindings[0].first && image_bindings[1].first &&
-        cb_descs[0].first) {
-        const auto& ui = texture_cache.GetImage(image_bindings[0].first);
-        const auto& scene = texture_cache.GetImage(image_bindings[1].first);
+        num_binds == 2 && bind_ids[0] && bind_ids[1] && cb_descs[0].first) {
+        const auto& ui = texture_cache.GetImage(bind_ids[0]);
+        const auto& scene = texture_cache.GetImage(bind_ids[1]);
         if (texture_cache.GetImage(cb_descs[0].first).usage.vo_surface &&
             ui.usage.render_target && ui.info.pixel_format == vk::Format::eR8G8B8A8Srgb &&
             scene.info.pixel_format == vk::Format::eR16G16B16A16Sfloat) {
-            Dlssg::NoteComposite(image_bindings[1].first, image_bindings[0].first, texture_cache);
+            Dlssg::NoteComposite(bind_ids[1], bind_ids[0], texture_cache);
             NoteUiShadow();
             static bool logged = false;
             if (!std::exchange(logged, true)) {
@@ -4550,8 +4683,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     u32 image_info_idx = first_image_idx;
     u32 image_binding_idx = 0;
     for (u32 array_size : image_descriptor_array_sizes) {
-        const auto& [_, desc] = image_bindings[image_binding_idx];
-        const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        const bool is_storage = bind_storage[image_binding_idx];
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified;
@@ -4578,9 +4710,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         return r && *r && std::strcmp(r, "1920x1080") != 0;
     }();
     const VideoCore::Image* ui_asset = nullptr;
-    if (ui_linear && image_bindings.size() == 1 && image_bindings[0].first &&
-        stage.images.size() == 1 && stage.images[0].array_size == 0) {
-        const auto& image = texture_cache.GetImage(image_bindings[0].first);
+    if (ui_linear && num_binds == 1 && bind_ids[0] && stage.images.size() == 1 &&
+        stage.images[0].array_size == 0) {
+        const auto& image = texture_cache.GetImage(bind_ids[0]);
         const auto& u = image.usage;
         if (!u.render_target && !u.depth_target && !u.storage && !u.vo_surface &&
             !image.binding.is_target && !image.info.props.is_depth &&
@@ -5642,6 +5774,39 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+    }
+    // sotc: SOTC_VIS_DIRECT v2: memory a visibility dispatch wrote directly is given back only once
+    // the GPU finished the dispatches queued so far (a late write would land in memory the game
+    // then maps elsewhere).
+    if (SotcStats::kVisDirect) {
+        bool overlaps = false;
+        {
+            std::scoped_lock lock{vis_ranges_mutex};
+            const auto range = decltype(vis_ranges)::interval_type::right_open(addr, addr + size);
+            overlaps = boost::icl::intersects(vis_ranges, range);
+            if (overlaps) {
+                vis_ranges -= range;
+            }
+        }
+        if (overlaps) {
+            u64 tick = 0;
+            const auto take = [this, &tick] {
+                if (VisWritesInFlight()) {
+                    tick = SotcStats::vis_tick.load(std::memory_order_acquire);
+                    Flush();
+                }
+            };
+            if (liverpool->IsBackThreaded() && !liverpool->OnBackThread()) {
+                liverpool->SendCommand<true>(take); // after the dispatches already queued
+            } else {
+                take();
+            }
+            if (tick) {
+                SotcStats::vis_unmap_waits.fetch_add(1, std::memory_order_relaxed);
+                scheduler.WaitSubmitted(tick, false);
+                scheduler.GetWorkSemaphore()->Wait(tick);
+            }
+        }
     }
 }
 
