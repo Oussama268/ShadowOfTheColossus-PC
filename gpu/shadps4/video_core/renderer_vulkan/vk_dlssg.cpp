@@ -656,6 +656,353 @@ std::atomic<u32> sr_errors{0};  // failed evaluates (recording thread); 3 turn s
 u32 sr_mode_in_w = 0, sr_mode_in_h = 0, sr_mode_out_w = 0, sr_mode_out_h = 0;
 std::atomic<const char*> sr_mode_name{"DLSS"}; // for the compare label
 
+const std::wstring& ExeDir() {
+    static const std::wstring dir = [] {
+        wchar_t path[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        std::wstring p(path, n);
+        const size_t slash = p.find_last_of(L"\\/");
+        return slash == std::wstring::npos ? std::wstring(L".") : p.substr(0, slash);
+    }();
+    return dir;
+}
+
+// sotc: DLSS Super Resolution straight through NVIDIA NGX, without Streamline, when frame
+// generation is off at start (ported from Lucas-blip-png's fork, 223a73e; SOTC_DLSS_NGX=0:
+// Streamline as before). Streamline's Vulkan interposer sits between the port and the driver for
+// every Vulkan call: at the idle Shrine (1280x720 -> 1080p, RTX 3060) it cost ~5% FPS on the
+// command thread (48.2 against 50.8 FPS with FSR 1 and no interposer, 2 rounds each), and with
+// it loaded the driver's Low Latency Mode applies (Ultra cost DLSS ~18% on an RTX 2080 Ti, 2mg,
+// fork issue #165). The NGX core (_nvngx.dll) comes with the driver: it is found through the
+// registry keys NVIDIA's header-only loader reads (nvsdk_ngx_loader.h) and called through its C
+// exports. Its parameter object is a C++ class built by MSVC, so its virtual methods go through
+// the MSVC vtable layout (overloads in reverse declaration order: Set void* 0, int 3, unsigned 4,
+// float 6; Get int* 11), checked against clang's x86_64-pc-windows-msvc code for
+// nvsdk_ngx_params.h.
+namespace Ngx {
+
+// The few NGX declarations used, with the values of NVIDIA's DLSS SDK 310.9 (nvsdk_ngx_defs.h,
+// nvsdk_ngx_defs_vk.h, nvsdk_ngx_params.h). The SDK's own headers may only be redistributed
+// built into a program, so they are not in this repository.
+using Result = u32;
+constexpr bool Failed(Result r) {
+    return (r & 0xFFF00000u) == 0xBAD00000u;
+}
+constexpr u32 kVersionApi = 0x15;
+constexpr u32 kFeatureSuperSampling = 1;
+enum : int { kMaxPerf, kBalanced, kMaxQuality, kUltraPerformance, kUltraQuality, kDlaa };
+enum : int { kIsHdr = 1 << 0, kMvLowRes = 1 << 1, kDepthInverted = 1 << 3 };
+struct Param;
+struct Handle;
+/// ResourceVk holding an image view (its union's larger member).
+struct ResourceVk {
+    VkImageView view;
+    VkImage image;
+    VkImageSubresourceRange range;
+    VkFormat format;
+    u32 width, height;
+    u32 type; ///< 0: image view
+    bool read_write;
+};
+
+using PfnRequiredExtensions = Result (*)(unsigned int*, const char***, unsigned int*,
+                                         const char***);
+// The core's exports have the NGX_SNIPPET_BUILD signatures of nvsdk_ngx_vk.h (NVIDIA's static
+// library turns the application API into them): Init_Ext2 takes the loader functions.
+using PfnInit = Result (*)(unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice,
+                           VkDevice, PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, u32,
+                           const Param*);
+using PfnParams = Result (*)(Param**);
+using PfnCreate = Result (*)(VkDevice, VkCommandBuffer, u32, Param*, Handle**);
+using PfnEvaluate = Result (*)(VkCommandBuffer, const Handle*, const Param*, void*);
+using PfnRelease = Result (*)(Handle*);
+
+HMODULE dll{};
+PfnInit init{};
+PfnParams get_caps{}, allocate{};
+PfnCreate create{};
+PfnEvaluate evaluate{};
+PfnRelease release{};
+std::vector<const char*> instance_exts, device_exts;
+std::atomic<bool> ready{false}; // DLSS available through NGX (read on the recording thread)
+int quality = kMaxQuality;      // SetSrOptions (command processor thread)
+u32 preset = 0;                 // render preset hint, sl::DLSSPreset's value (the same numbers)
+Param* params{};                // recording thread after Init
+Handle* handle{};
+struct Key {
+    u32 w, h, ow, oh;
+    int quality;
+    u32 preset;
+    bool inverted, hdr;
+    bool operator==(const Key&) const = default;
+} key{};
+
+bool Wanted() {
+    static const bool wanted = [] {
+        const char* v = std::getenv("SOTC_DLSS_NGX");
+        return !v || v[0] != '0';
+    }();
+    return wanted;
+}
+
+template <typename F>
+F Slot(const Param* p, int slot) {
+    return reinterpret_cast<F>((*reinterpret_cast<void* const* const*>(p))[slot]);
+}
+void SetPtr(Param* p, const char* n, void* v) {
+    Slot<void (*)(Param*, const char*, void*)>(p, 0)(p, n, v);
+}
+void SetI(Param* p, const char* n, int v) {
+    Slot<void (*)(Param*, const char*, int)>(p, 3)(p, n, v);
+}
+void SetUI(Param* p, const char* n, unsigned v) {
+    Slot<void (*)(Param*, const char*, unsigned)>(p, 4)(p, n, v);
+}
+void SetF(Param* p, const char* n, float v) {
+    Slot<void (*)(Param*, const char*, float)>(p, 6)(p, n, v);
+}
+int GetI(Param* p, const char* n) {
+    int v = 0;
+    Slot<Result (*)(Param*, const char*, int*)>(p, 11)(p, n, &v);
+    return v;
+}
+
+/// Before the instance: finds _nvngx.dll and the extensions it needs.
+bool Load() {
+    wchar_t path[MAX_PATH];
+    const auto read = [&](const wchar_t* key, const wchar_t* value) {
+        DWORD size = sizeof(path);
+        return RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_SZ, nullptr, path, &size) ==
+               ERROR_SUCCESS;
+    };
+    if (!read(L"System\\CurrentControlSet\\Services\\nvlddmkm\\Parameters\\NGXCore", L"NGXPath") &&
+        !read(L"System\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore", L"NGXPath") &&
+        !read(L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath")) {
+        std::fprintf(stderr, "SOTC DLSS NGX: no NGX core in the registry, Streamline instead\n");
+        return false;
+    }
+    const std::wstring file = std::wstring(path) + L"\\_nvngx.dll";
+    dll = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const auto required = dll ? reinterpret_cast<PfnRequiredExtensions>(
+                                    GetProcAddress(dll, "NVSDK_NGX_VULKAN_RequiredExtensions"))
+                              : nullptr;
+    const auto get = [](auto& out, const char* name) {
+        out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(GetProcAddress(dll, name));
+        return out != nullptr;
+    };
+    if (!required || !get(init, "NVSDK_NGX_VULKAN_Init_Ext2") ||
+        !get(get_caps, "NVSDK_NGX_VULKAN_GetCapabilityParameters") ||
+        !get(allocate, "NVSDK_NGX_VULKAN_AllocateParameters") ||
+        !get(create, "NVSDK_NGX_VULKAN_CreateFeature1") ||
+        !get(evaluate, "NVSDK_NGX_VULKAN_EvaluateFeature") ||
+        !get(release, "NVSDK_NGX_VULKAN_ReleaseFeature")) {
+        std::fprintf(stderr, "SOTC DLSS NGX: %ls not usable (error %lu), Streamline instead\n",
+                     file.c_str(), GetLastError());
+        if (dll) {
+            FreeLibrary(dll);
+            dll = nullptr;
+        }
+        return false;
+    }
+    unsigned int ni = 0, nd = 0;
+    const char** ie{};
+    const char** de{};
+    if (Failed(required(&ni, &ie, &nd, &de))) {
+        ni = nd = 0;
+    }
+    instance_exts.assign(ie, ie + ni);
+    device_exts.assign(de, de + nd);
+    std::fprintf(stderr, "SOTC DLSS NGX: %ls, %u instance and %u device extensions\n", file.c_str(),
+                 ni, nd);
+    return true;
+}
+
+/// After the device: NGX initialised and DLSS Super Resolution available.
+bool Init(const Instance& instance) {
+    // nvngx_dlss.dll is looked for next to the executable first. 231313132: the application id
+    // of NVIDIA's DLSS samples, for applications without their own.
+    Result r =
+        init(231313132ull, ExeDir().c_str(), static_cast<VkInstance>(instance.GetInstance()),
+             static_cast<VkPhysicalDevice>(instance.GetPhysicalDevice()),
+             static_cast<VkDevice>(instance.GetDevice()),
+             VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+             VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, kVersionApi, nullptr);
+    Param* caps{};
+    if (!Failed(r)) {
+        r = get_caps(&caps);
+    }
+    if (Failed(r) || !caps) {
+        std::fprintf(stderr, "SOTC DLSS NGX: init failed (%#x), FSR 1 instead\n",
+                     static_cast<u32>(r));
+        return false;
+    }
+    const int available = GetI(caps, "SuperSampling.Available");
+    const int old_driver = GetI(caps, "SuperSampling.NeedsUpdatedDriver");
+    if (!available || Failed(allocate(&params)) || !params) {
+        std::fprintf(stderr,
+                     "SOTC DLSS NGX: DLSS not available (needs a newer driver: %d), FSR 1 instead\n",
+                     old_driver);
+        return false;
+    }
+    ready = true;
+    std::fprintf(stderr, "SOTC DLSS: super resolution available through NGX, without Streamline\n");
+    return true;
+}
+
+/// A DLSS mode for this input height (NGX mode: no slDLSSGetOptimalSettings): the mode whose
+/// scale (1.5 quality, 1.72 balanced, 2 performance, 3 ultra performance) is closest, DLAA at
+/// 1:1 or more; false when the input is under a third of the output.
+bool ChooseMode(u32 in_w, u32 in_h, u32 out_w, u32 out_h, sl::DLSSMode& mode) {
+    if (in_w >= out_w && in_h >= out_h) {
+        mode = sl::DLSSMode::eDLAA;
+        return true;
+    }
+    if (in_h * 3 + 2 < out_h || in_w * 3 + 2 < out_w) {
+        return false;
+    }
+    const float scale = static_cast<float>(out_h) / static_cast<float>(std::max(in_h, 1u));
+    struct Choice {
+        float scale;
+        sl::DLSSMode mode;
+    };
+    static constexpr Choice choices[] = {{1.5f, sl::DLSSMode::eMaxQuality},
+                                         {1.724f, sl::DLSSMode::eBalanced},
+                                         {2.0f, sl::DLSSMode::eMaxPerformance},
+                                         {3.0f, sl::DLSSMode::eUltraPerformance}};
+    float best = 1e9f;
+    for (const Choice& c : choices) {
+        const float d = std::abs(c.scale - scale);
+        if (d < best) {
+            best = d;
+            mode = c.mode;
+        }
+    }
+    return true;
+}
+
+int Quality(sl::DLSSMode mode) {
+    switch (mode) {
+    case sl::DLSSMode::eDLAA:
+        return kDlaa;
+    case sl::DLSSMode::eBalanced:
+        return kBalanced;
+    case sl::DLSSMode::eMaxPerformance:
+        return kMaxPerf;
+    case sl::DLSSMode::eUltraPerformance:
+        return kUltraPerformance;
+    default:
+        return kMaxQuality;
+    }
+}
+
+bool IsDepthFormat(vk::Format f) {
+    return f == vk::Format::eD32Sfloat || f == vk::Format::eD16Unorm ||
+           f == vk::Format::eD24UnormS8Uint || f == vk::Format::eD32SfloatS8Uint ||
+           f == vk::Format::eD16UnormS8Uint || f == vk::Format::eX8D24UnormPack32;
+}
+
+struct Image {
+    VkImage image{};
+    VkImageView view{};
+    vk::Format format{};
+    u32 width{}, height{};
+};
+
+ResourceVk Resource(const Image& i, bool write) {
+    return ResourceVk{
+        .view = i.view,
+        .image = i.image,
+        .range = {IsDepthFormat(i.format) ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)
+                                          : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),
+                  0, 1, 0, 1},
+        .format = static_cast<VkFormat>(i.format),
+        .width = i.width,
+        .height = i.height,
+        .type = 0,
+        .read_write = write,
+    };
+}
+
+/// One evaluate's inputs, captured on the command processor thread.
+struct Inputs {
+    Image color, out, depth, mvec, bias;
+    bool use_bias{};
+    float jitter_x{}, jitter_y{}, mv_x{}, mv_y{};
+    bool reset{};
+    Key key{};
+};
+
+/// On the recording thread with the real command buffer (NGX records through the driver).
+bool Evaluate(VkCommandBuffer cmdbuf, const Inputs& in) {
+    if (!handle || !(in.key == key)) {
+        if (handle) {
+            (void)g_instance->GetDevice().waitIdle();
+            release(handle);
+            handle = nullptr;
+        }
+        const Key& k = in.key;
+        SetUI(params, "CreationNodeMask", 1);
+        SetUI(params, "VisibilityNodeMask", 1);
+        SetUI(params, "Width", k.w);
+        SetUI(params, "Height", k.h);
+        SetUI(params, "OutWidth", k.ow);
+        SetUI(params, "OutHeight", k.oh);
+        SetI(params, "PerfQualityValue", k.quality);
+        SetI(params, "DLSS.Feature.Create.Flags",
+             kMvLowRes | (k.inverted ? kDepthInverted : 0) | (k.hdr ? kIsHdr : 0));
+        SetI(params, "DLSS.Enable.Output.Subrects", 0);
+        // sl::DLSSPreset and the NGX render preset hint share their values (E 5, K 11, M 13).
+        SetUI(params, "DLSS.Hint.Render.Preset.DLAA", k.preset);
+        SetUI(params, "DLSS.Hint.Render.Preset.Quality", k.preset);
+        SetUI(params, "DLSS.Hint.Render.Preset.Balanced", k.preset);
+        SetUI(params, "DLSS.Hint.Render.Preset.Performance", k.preset);
+        SetUI(params, "DLSS.Hint.Render.Preset.UltraPerformance", k.preset);
+        SetUI(params, "DLSS.Hint.Render.Preset.UltraQuality", k.preset);
+        const Result r = create(static_cast<VkDevice>(g_instance->GetDevice()), cmdbuf,
+                                kFeatureSuperSampling, params, &handle);
+        if (Failed(r) || !handle) {
+            std::fprintf(stderr, "SOTC DLSS NGX: creating DLSS %ux%u -> %ux%u failed (%#x)\n",
+                         k.w, k.h, k.ow, k.oh, static_cast<u32>(r));
+            handle = nullptr;
+            return false;
+        }
+        key = k;
+        std::fprintf(stderr, "SOTC DLSS NGX: DLSS %ux%u -> %ux%u, quality %d, preset %u\n", k.w,
+                     k.h, k.ow, k.oh, k.quality, k.preset);
+    }
+    ResourceVk color_r = Resource(in.color, false);
+    ResourceVk out_r = Resource(in.out, true);
+    ResourceVk depth_r = Resource(in.depth, false);
+    ResourceVk mvec_r = Resource(in.mvec, false);
+    ResourceVk bias_r = Resource(in.bias, false);
+    SetPtr(params, "Color", &color_r);
+    SetPtr(params, "Output", &out_r);
+    SetPtr(params, "Depth", &depth_r);
+    SetPtr(params, "MotionVectors", &mvec_r);
+    SetPtr(params, "DLSS.Input.Bias.Current.Color.Mask", in.use_bias ? &bias_r : nullptr);
+    SetF(params, "Jitter.Offset.X", in.jitter_x);
+    SetF(params, "Jitter.Offset.Y", in.jitter_y);
+    SetF(params, "Sharpness", 0.0f);
+    SetI(params, "Reset", in.reset ? 1 : 0);
+    SetF(params, "MV.Scale.X", in.mv_x);
+    SetF(params, "MV.Scale.Y", in.mv_y);
+    SetUI(params, "DLSS.Render.Subrect.Dimensions.Width", in.key.w);
+    SetUI(params, "DLSS.Render.Subrect.Dimensions.Height", in.key.h);
+    SetF(params, "DLSS.Pre.Exposure", 1.0f);
+    SetF(params, "DLSS.Exposure.Scale", 1.0f);
+    const Result r = evaluate(cmdbuf, handle, params, nullptr);
+    if (Failed(r)) {
+        static u32 errors = 0;
+        if (errors++ < 5) {
+            std::fprintf(stderr, "SOTC DLSS NGX: evaluate failed (%#x)\n", static_cast<u32>(r));
+        }
+        return false;
+    }
+    return true;
+}
+
+} // namespace Ngx
+
 bool CreateImage(vk::Format format, u32 width, u32 height, bool depth, vk::Image& image,
                  VmaAllocation& alloc, VkDeviceMemory& memory, vk::ImageView& view);
 
@@ -705,6 +1052,13 @@ bool SrModeFits(u32 in_w, u32 in_h, u32 out_w, u32 out_h) {
         return last_fits;
     }
     bool fits = in_w >= out_w && in_h >= out_h;
+    if (Ngx::ready) {
+        sl::DLSSMode mode{};
+        fits = Ngx::ChooseMode(in_w, in_h, out_w, out_h, mode);
+        last[0] = in_w, last[1] = in_h, last[2] = out_w, last[3] = out_h;
+        last_fits = fits;
+        return fits;
+    }
     sl::DLSSOptions options{};
     options.outputWidth = out_w;
     options.outputHeight = out_h;
@@ -737,7 +1091,9 @@ bool SetSrOptions(u32 in_w, u32 in_h, u32 out_w, u32 out_h) {
     // Tonemapped, 0..1; with HDR output the game's scene goes above 1.0.
     options.colorBuffersHDR = sr_hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     sl::DLSSMode best = sl::DLSSMode::eMaxQuality;
-    if (in_w >= out_w && in_h >= out_h) {
+    if (Ngx::ready) {
+        Ngx::ChooseMode(in_w, in_h, out_w, out_h, best);
+    } else if (in_w >= out_w && in_h >= out_h) {
         best = sl::DLSSMode::eDLAA;
     } else {
         u32 best_diff = ~0u;
@@ -784,7 +1140,12 @@ bool SetSrOptions(u32 in_w, u32 in_h, u32 out_w, u32 out_h) {
                        : best == sl::DLSSMode::eMaxPerformance ? "DLSS Performance"
                                                                : "DLSS Ultra Performance",
                        std::memory_order_relaxed);
-    const sl::Result r = api.dlss_set_options(sl::ViewportHandle{0}, options);
+    if (Ngx::ready) {
+        Ngx::quality = Ngx::Quality(best);
+        Ngx::preset = static_cast<u32>(preset);
+    }
+    const sl::Result r =
+        Ngx::ready ? sl::Result::eOk : api.dlss_set_options(sl::ViewportHandle{0}, options);
     std::fprintf(stderr, "SOTC DLSS: %ux%u -> %ux%u, mode %u%s\n", in_w, in_h, out_w, out_h,
                  static_cast<u32>(best), r == sl::Result::eOk ? "" : " (slDLSSSetOptions failed)");
     if (r != sl::Result::eOk) {
@@ -964,6 +1325,10 @@ PFN_vkGetInstanceProcAddr LoadInterposer() {
     if (!fg_wanted && !sr_wanted) {
         return nullptr;
     }
+    // sotc: DLSS without frame generation at start: through NGX, without Streamline (Ngx above).
+    if (sr_wanted && !fg_wanted && Ngx::Wanted() && Ngx::Load()) {
+        return nullptr;
+    }
     if (const char* l = std::getenv("SOTC_DLSSG_LOG")) {
         log_level = std::atoi(l);
     }
@@ -1051,6 +1416,10 @@ void OnDeviceCreated(const Instance& instance) {
         if (sr_supported) {
             sr_mode_name.store(Fsr4::Name(), std::memory_order_relaxed);
         }
+    }
+    if (Ngx::dll) {
+        sr_supported = Ngx::Init(instance);
+        return;
     }
     if (!loaded) {
         return;
@@ -1619,8 +1988,8 @@ Upscaled Upscale(u32 frame_id, Scheduler& scheduler, VideoCore::TextureCache& te
         out_w = f.width * 2;
         out_h = f.height * 2;
     }
-    sl::FrameToken* token = Token(f.index);
-    if (!token || !SetSrOptions(f.width, f.height, out_w, out_h) ||
+    sl::FrameToken* token = Ngx::ready ? nullptr : Token(f.index);
+    if ((!token && !Ngx::ready) || !SetSrOptions(f.width, f.height, out_w, out_h) ||
         !EnsureSrImage(sr_out, vk::Format::eR16G16B16A16Sfloat, out_w, out_h)) {
         sr_prev = false;
         return {};
@@ -1679,6 +2048,38 @@ Upscaled Upscale(u32 frame_id, Scheduler& scheduler, VideoCore::TextureCache& te
         sl::ResourceTag{&bias, sl::kBufferTypeBiasCurrentColorHint, life, &in_extent},
     };
     const u32 tag_count = sky_bias_written ? 5u : 4u;
+    if (Ngx::ready) {
+        const sl::Constants& k = f.constants;
+        Ngx::Inputs inputs{
+            .color = {static_cast<VkImage>(sr_color.image), static_cast<VkImageView>(sr_color.view),
+                      sr_color.format, f.width, f.height},
+            .out = {static_cast<VkImage>(sr_out.image), static_cast<VkImageView>(sr_out.view),
+                    sr_out.format, out_w, out_h},
+            .depth = {static_cast<VkImage>(f.depth), static_cast<VkImageView>(f.depth_view),
+                      f.depth_format, f.width, f.height},
+            .mvec = {static_cast<VkImage>(f.mvec), static_cast<VkImageView>(f.mvec_view),
+                     f.mvec_format, f.width, f.height},
+            .bias = {static_cast<VkImage>(f.bias), static_cast<VkImageView>(f.bias_view),
+                     vk::Format::eR8G8B8A8Unorm, f.width, f.height},
+            .use_bias = sky_bias_written,
+            .jitter_x = k.jitterOffset.x,
+            .jitter_y = k.jitterOffset.y,
+            // Streamline's scale makes the vectors UV units; NGX's makes them pixels.
+            .mv_x = k.mvecScale.x * static_cast<float>(f.width),
+            .mv_y = k.mvecScale.y * static_cast<float>(f.height),
+            .reset = k.reset == sl::Boolean::eTrue || !sr_prev,
+            .key = {f.width, f.height, out_w, out_h, Ngx::quality, Ngx::preset,
+                    k.depthInverted == sl::Boolean::eTrue, sr_hdr},
+        };
+        scheduler.RecordDeferred([inputs](vk::CommandBuffer real) {
+            if (!Ngx::Evaluate(static_cast<VkCommandBuffer>(real), inputs)) {
+                const u32 errors = ++sr_errors;
+                if (errors == 3) {
+                    std::fprintf(stderr, "SOTC DLSS NGX: 3 failures, super resolution off\n");
+                }
+            }
+        });
+    } else {
     // With the command recorder, cmdbuf is a fake handle that only our dispatcher understands: NGX
     // records into the command buffer through the driver, so tag and evaluate on the recording
     // thread with the real one. The result comes later; failures turn DLSS off on a later frame.
@@ -1704,6 +2105,7 @@ Upscaled Upscale(u32 frame_id, Scheduler& scheduler, VideoCore::TextureCache& te
                          errors >= 3 ? ", super resolution off" : "");
         }
     });
+    }
     const auto done = barrier(sr_out.image, Layout::eGeneral, Layout::eShaderReadOnlyOptimal,
                               Stage::eAllCommands, Access::eShaderWrite | Access::eShaderRead,
                               Stage::eFragmentShader, Access::eShaderRead);
@@ -2143,6 +2545,10 @@ void PrepareInputs(u32 frame_id, vk::CommandBuffer cmdbuf, VideoCore::TextureCac
     if (!(supported && FrameGen::Current() == FrameGen::Mode::Dlss) && (!sr_supported || sr_fsr)) {
         return;
     }
+    if (Ngx::ready && !(supported && FrameGen::Current() == FrameGen::Mode::Dlss)) {
+        f.sl_valid = true; // NGX reads f.constants at the evaluate
+        return;
+    }
     if (sl::FrameToken* token = Token(f.index)) {
         const sl::Result r = api.set_constants(constants, *token, sl::ViewportHandle{0});
         if (r != sl::Result::eOk) {
@@ -2378,6 +2784,10 @@ bool GetFrameInputs(u32 frame_id, FrameInputs& out) {
     out.depth_inverted = c.depthInverted == sl::Boolean::eTrue;
     out.reset = c.reset == sl::Boolean::eTrue;
     return true;
+}
+
+const std::vector<const char*>& NgxExtensions(bool device) {
+    return device ? Ngx::device_exts : Ngx::instance_exts;
 }
 
 } // namespace Vulkan::Dlssg

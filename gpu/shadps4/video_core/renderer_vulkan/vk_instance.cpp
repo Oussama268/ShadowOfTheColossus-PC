@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <boost/container/static_vector.hpp>
@@ -460,6 +461,13 @@ bool Instance::CreateDevice() {
     const bool calibrated_timestamps =
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
     // Device fault reporting: lets us print the faulting address/type after a device loss.
+    // sotc: the device extensions NVIDIA NGX asks for (DLSS without Streamline).
+    for (const char* e : Dlssg::NgxExtensions(true)) {
+        if (std::none_of(enabled_extensions.begin(), enabled_extensions.end(),
+                         [e](const char* x) { return std::strcmp(x, e) == 0; })) {
+            add_extension(e);
+        }
+    }
     device_fault = add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     if (device_fault) {
         const auto fault_features = feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>();
