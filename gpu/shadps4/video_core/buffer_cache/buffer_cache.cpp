@@ -1620,6 +1620,18 @@ bool BufferCache::SynchronizeDmaRange(VAddr addr, u64 size) {
     if ((addr >> ARENA_PAGE_BITS) + 1 < ((addr + size - 1) >> ARENA_PAGE_BITS)) {
         return false;
     }
+    // sotc: a full sweep still runs when none ran for SOTC_DMA_RANGE_GAP_MS (default 16, about
+    // once a frame). With the known ranges in place of ~250 sweeps a second, a full sweep came
+    // only with the next shader of unknown raw reads, and what the game wrote into resident
+    // ranges meanwhile went up in one go: at an area change of the ride benchmark one sweep
+    // uploaded ~300 MB (a 241 ms frame). Swept about once a frame, it goes up as before.
+    static const auto max_gap = [] {
+        const char* v = std::getenv("SOTC_DMA_RANGE_GAP_MS");
+        return std::chrono::milliseconds(v ? std::strtoul(v, nullptr, 10) : 16);
+    }();
+    if (std::chrono::steady_clock::now() - last_dma_sweep >= max_gap) {
+        SynchronizeDmaBuffers(); // the range itself is obtained below in any case
+    }
     fault_process_pending = true;
     SotcStats::dma_range_syncs.fetch_add(1, std::memory_order_relaxed);
     (void)ObtainBuffer(addr, static_cast<u32>(size), false);
@@ -1640,6 +1652,7 @@ void BufferCache::SynchronizeDmaBuffers() {
     fault_process_pending = true;
     const u64 uploads_before = SotcStats::uploads.load(std::memory_order_relaxed);
     const auto sweep_start = std::chrono::steady_clock::now();
+    last_dma_sweep = sweep_start;
     u64 ranges = 0;
     // sotc (SOTC_DMA_MERGE=0 disables): the sweep visited ~1200 resident ranges ~100 times a
     // second, one tracker walk + staging request each. Touching ranges whose start maps to the

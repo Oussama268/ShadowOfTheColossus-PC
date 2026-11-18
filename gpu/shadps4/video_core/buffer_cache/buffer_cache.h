@@ -376,6 +376,8 @@ private:
     /// merged into runs of (device address, bytes). Only rebuilt at the top of a sweep.
     std::vector<std::pair<VAddr, u64>> dma_runs;
     bool dma_full_pending{}; // sotc: the next DMA sweep visits every run (see SynchronizeDmaBuffers)
+    /// sotc: when the last DMA sweep started (SynchronizeDmaRange sweeps again after a while).
+    std::chrono::steady_clock::time_point last_dma_sweep{};
     std::vector<std::pair<VAddr, u64>> dma_spans;
     /// Readback windows requested recently; downloaded together with the next readback.
     struct HotReadback {
