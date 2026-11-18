@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.76.2-opt16 — 2026-11-18
+- **Inclui tudo do repositório principal das versões v0.76, v0.76.1 e v0.76.2** (menu F1 novo, CPUs antigas, música no
+  volume do console, linhas no céu em AMD, 5º colosso no modo PS4 Pro a 60 FPS, correções para processadores Intel).
+- **Texturas ligadas mais rápido:** quando uma etapa de desenho usa as mesmas texturas da última vez, o port reaproveita o
+  que elas resolveram em vez de procurar cada uma de novo (a memória de texturas do PR #308 de Lukto02, pelo fork de
+  Lucas-blip-png). Conferido contra a ligação completa: 14,6 milhões de verificações, nenhuma diferença.
+  `SOTC_DRAW_MEMO=0` desliga.
+- Desempenho (RTX 3060 Laptop): Santuário parado, 720p para 1080p, cerca de +1,5% de FPS; percurso e colossos iguais.
+- O cache de shaders é refeito na primeira abertura, então a primeira sessão engasga mais.
+
+### English
+- **Everything from the main repository's v0.76, v0.76.1 and v0.76.2** (new F1 menu, older CPUs, music at the console's
+  level, sky lines on AMD, 5th colossus in PS4 Pro mode at 60 FPS, Intel CPU fixes).
+- **Faster texture binding:** when a draw stage uses the same textures as last time, the port reuses what they resolved
+  to instead of looking each one up again (the texture memo of Lukto02's PR #308, via Lucas-blip-png's fork). Checked
+  against the full binding: 14.6 million checks, no difference. `SOTC_DRAW_MEMO=0` turns it off.
+- Performance (RTX 3060 Laptop): idle Shrine, 720p to 1080p, about +1.5% FPS; ride and colossi unchanged.
+- The shader cache is rebuilt on first launch, so the first session stutters more.
+
 ## 0.76.2 — 2026-11-17
 - 🛠️ **Processadores Intel: o herói caindo através do chão e a queda na tela de título corrigidos** (desde a 0.76). Na preparação do jogo, a lista de funções das bibliotecas lidas pela emulação de BMI1/LZCNT/MOVBE apagava a lista de funções do próprio jogo (55.790 viravam 731). Sem ela, a emulação de SSE4a (todo processador Intel) entrava sem a proteção da pilha em 3 funções do jogo: física quebrada e, com a geração de quadros desligada, o jogo fechava ~10 s depois de abrir (guest 0xf42ce0). Agora as listas se somam. Não é preciso preparar o jogo de novo.
 
