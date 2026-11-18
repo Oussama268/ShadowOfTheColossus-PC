@@ -1611,6 +1611,21 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     return memory_tracker->IsRegionGpuModified(addr, size);
 }
 
+bool BufferCache::SynchronizeDmaRange(VAddr addr, u64 size) {
+    if (size == 0 || size > 64_MB || !memory->GetBackingPointer(addr) ||
+        !memory->GetBackingPointer(addr + size - 1)) {
+        return false;
+    }
+    // GetArena handles a range of two arena pages at most; stay inside one of them.
+    if ((addr >> ARENA_PAGE_BITS) + 1 < ((addr + size - 1) >> ARENA_PAGE_BITS)) {
+        return false;
+    }
+    fault_process_pending = true;
+    SotcStats::dma_range_syncs.fetch_add(1, std::memory_order_relaxed);
+    (void)ObtainBuffer(addr, static_cast<u32>(size), false);
+    return true;
+}
+
 void BufferCache::SynchronizeDmaBuffers() {
     // sotc: SOTC_DMA_SYNC_SKIP=1, diagnostic only: no sweep, to weigh its share of the stalls when
     // a new area loads (shaders unchanged, unlike turning the DMA off; reflections may lag).

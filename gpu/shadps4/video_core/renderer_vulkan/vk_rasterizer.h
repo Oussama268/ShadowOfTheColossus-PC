@@ -514,7 +514,10 @@ private:
         bool uses_dma{};
         bool valid{};
         boost::container::small_vector<u32, 8> lod_marks{}; ///< SotcLod banks the bind marked
+        /// sotc: known raw pointer ranges synchronised alone (KnownDmaRange), again on a hit
+        boost::container::small_vector<std::pair<VAddr, u64>, 2> dma_ranges{};
     };
+    boost::container::small_vector<std::pair<VAddr, u64>, 2> dma_ranges; ///< bind in progress
     boost::container::small_vector<u32, 8> lod_marks; ///< banks marked by the bind in progress
     FastBindState fast_bind{};
     bool fast_bind_hit{};

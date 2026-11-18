@@ -785,6 +785,10 @@ void VideoOutDriver::Flip(const Request& req) {
                              uploading / seconds, sweep_ns / 1e6 / seconds,
                              idle_ns / 1e6 / seconds);
             }
+            if (const uint64_t known = SotcStats::dma_range_syncs.exchange(0)) {
+                ReportPrintf(report, "SOTC DMA known ranges %.0f/s (instead of sweeps)\n",
+                             known / seconds);
+            }
             if (const uint64_t images = SotcStats::census_count.load(std::memory_order_relaxed)) {
                 const auto mib = [](const std::atomic<uint64_t>& v) {
                     return static_cast<unsigned long long>(v.load(std::memory_order_relaxed) >> 20);

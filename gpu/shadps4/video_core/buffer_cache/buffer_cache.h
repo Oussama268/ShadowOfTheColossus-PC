@@ -171,6 +171,11 @@ public:
 
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
+    /// sotc: the DMA sweep restricted to [addr, addr + size): for shaders whose raw pointer reads
+    /// are known (vk_shader_hle.cpp KnownDmaRange). The range is made resident and uploaded as a
+    /// binding would be; the fault buffer is still processed after the submit. False when the
+    /// range cannot be handled this way (the caller sweeps everything).
+    bool SynchronizeDmaRange(VAddr addr, u64 size);
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);

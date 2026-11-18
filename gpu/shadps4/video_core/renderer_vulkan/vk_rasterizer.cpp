@@ -2812,6 +2812,7 @@ void Rasterizer::CommitFastBind(const Pipeline* pipeline, u64 hash, bool uses_dm
     fast_bind.tick = scheduler.CurrentTick();
     fast_bind.uses_dma = uses_dma;
     fast_bind.lod_marks.assign(lod_marks.begin(), lod_marks.end());
+    fast_bind.dma_ranges.assign(dma_ranges.begin(), dma_ranges.end());
     fast_bind.valid = true;
 }
 
@@ -2895,6 +2896,13 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             if (fast_bind.uses_dma) {
                 const SotcStats::SplitTimer dma_split{SotcStats::SplitBindDma};
                 buffer_cache.SynchronizeDmaBuffers();
+            } else {
+                for (const auto& [dma_addr, dma_size] : fast_bind.dma_ranges) {
+                    if (!buffer_cache.SynchronizeDmaRange(dma_addr, dma_size)) {
+                        buffer_cache.SynchronizeDmaBuffers();
+                        break;
+                    }
+                }
             }
             return true;
         }
@@ -2905,6 +2913,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     }
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
+    dma_ranges.clear();
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
             continue;
@@ -2919,7 +2928,17 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             const SotcStats::SplitTimer textures_split{SotcStats::SplitBindTextures};
             BindTextures(*stage, binding);
         }
-        uses_dma |= stage->uses_dma;
+        // sotc: a known shader's raw pointer range is synchronised alone (KnownDmaRange).
+        if (stage->uses_dma) {
+            VAddr dma_addr = 0;
+            u64 dma_size = 0;
+            if (KnownDmaRange(*stage, dma_addr, dma_size) &&
+                buffer_cache.SynchronizeDmaRange(dma_addr, dma_size)) {
+                dma_ranges.emplace_back(dma_addr, dma_size);
+            } else {
+                uses_dma = true;
+            }
+        }
     }
 
     if (uses_dma) {

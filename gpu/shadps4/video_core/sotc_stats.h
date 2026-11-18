@@ -195,6 +195,8 @@ inline std::atomic<uint64_t> rb_narrow_kib{0}, rb_narrow_kept_bytes{0}, rb_hot_e
 /// sotc: readbacks with a streaming window (SOTC_RB_STREAM, BufferCache::ReadMemory)
 inline std::atomic<uint64_t> rb_stream_windows{0};
 inline std::atomic<uint64_t> uploads{0};        ///< SynchronizeMemory copies (CPU data to GPU)
+/// sotc: known-range DMA syncs (SynchronizeDmaRange) in place of a sweep.
+inline std::atomic<uint64_t> dma_range_syncs{0};
 /// DMA sweeps (SynchronizeDmaBuffers): count, resident ranges visited, sweeps that uploaded.
 inline std::atomic<uint64_t> dma_sweeps{0}, dma_sweep_ranges{0}, dma_sweep_uploading{0};
 /// ... merged runs visited, and time (ns) in all sweeps and in the ones that uploaded nothing.
