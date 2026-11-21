@@ -1,4 +1,4 @@
-# Shadow of the Colossus — PC native port · v0.76.2-opt16
+# Shadow of the Colossus — PC native port · v0.76.2-opt17
 
 <a href="https://recomplauncher.com/game/shadowofthecolossus-pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
@@ -28,6 +28,7 @@ game needs, in the style of [bloodborne_pc](https://github.com/Supermedo/bloodbo
 
 | Version | Improvements and fixes |
 |---|---|
+| **0.76.2-opt17** | **Less copying to the GPU, fewer long hitches.** Before every draw of the light and particle shaders the port re-sent everything the game had written into any buffer memory ever used (about 1.3 GB watched); it now keeps current only the memory those shaders really read (about 7 MB). Idle Shrine (RTX 3060 Laptop): about +2% FPS, 12 -> 3-8 MB copied per frame; ride benchmark: same FPS, no frame over 100 ms in the test runs. **DLSS without Streamline** (from Lucas-blip-png's fork): with frame generation off, DLSS calls the driver directly, which also avoids the Low Latency Mode slowdown. From the main repository's newer commits: the shader cache is kept across updates, compute shaders are translated ahead, dynamic FPS recovers sooner after an area change. PGO profile retrained. |
 | **0.76.2-opt16** | Everything from the main repository's v0.76, v0.76.1 and v0.76.2 (new F1 menu, older CPUs without BMI1/LZCNT/MOVBE, music at the console's level, sky lines on AMD fixed, 5th colossus fix in PS4 Pro 60 FPS mode, Intel CPU fixes), plus a faster texture binding step: a draw stage whose textures are the same as last time reuses what they resolved to instead of looking each one up again (the texture memo of Lukto02's PR #308, via Lucas-blip-png's fork). Idle Shrine (RTX 3060 Laptop, 720p to 1080p): about +1.5% FPS; ride and colossi unchanged. |
 | **0.76.2** | 🛠️ **Intel CPUs: the hero falling through the floor and the crash at the title screen fixed** (since 0.76): the CPU patches lost the game's function list once the linked modules' lists were read, so a stack-protection patch was not applied. |
 | **0.76.1** | 🌌 **Dashed lines in the sky on AMD Radeon fixed** (#432, #433): one sky shader read values from neighbouring pixels in a way AMD's driver does not support at triangle edges. The shader cache is rebuilt once. |

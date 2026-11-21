@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.76.2-opt17 — 2026-11-21
+- **Menos cópia para a placa, menos engasgos longos.** Antes de cada desenho dos shaders de luzes e de partículas, o port
+  reenviava tudo o que o jogo tinha escrito em qualquer memória de buffer já usada (cerca de 1,3 GB vigiados). Agora só
+  mantém atualizada a memória que esses shaders leem de verdade (cerca de 7 MB); o resto sobe quando é usado.
+  `SOTC_DMA_TRACKED=0` volta ao comportamento antigo. Parte da ideia vem do PR #308 de Lukto02, pelo fork de Lucas-blip-png.
+- **DLSS sem o Streamline** (do fork de Lucas-blip-png): com a geração de quadros desligada, o DLSS chama o driver
+  direto (NGX). Evita também a perda de FPS com o Modo de Latência Baixa do driver. `SOTC_DLSS_NGX=0` volta ao Streamline.
+- **Do repositório principal** (commits depois da v0.76.2): o cache de shaders é mantido entre atualizações, shaders de
+  computação novos são traduzidos antes do uso, e o FPS dinâmico volta a 60 mais cedo depois de uma troca de área.
+- Desempenho (RTX 3060 Laptop): Santuário parado cerca de +2% de FPS, de 12 para 3 a 8 MB copiados por quadro;
+  percurso com o mesmo FPS e nenhum quadro acima de 100 ms nas execuções de teste. Perfil de PGO refeito.
+- O cache de shaders é refeito nesta atualização (uma vez); as próximas o mantêm.
+
+### English
+- **Less copying to the GPU, fewer long hitches.** Before every draw of the light and particle shaders the port re-sent
+  everything the game had written into any buffer memory ever used (about 1.3 GB watched). It now keeps current only
+  the memory those shaders really read (about 7 MB); the rest is sent when it is used. `SOTC_DMA_TRACKED=0` restores
+  the old behaviour. Part of the idea comes from Lukto02's PR #308, via Lucas-blip-png's fork.
+- **DLSS without Streamline** (from Lucas-blip-png's fork): with frame generation off, DLSS calls the driver directly
+  (NGX). It also avoids the FPS loss with the driver's Low Latency Mode. `SOTC_DLSS_NGX=0` goes back to Streamline.
+- **From the main repository** (commits after v0.76.2): the shader cache is kept across updates, new compute shaders
+  are translated ahead of use, and dynamic FPS returns to 60 sooner after an area change.
+- Performance (RTX 3060 Laptop): idle Shrine about +2% FPS, 12 -> 3-8 MB copied per frame; ride with the same FPS and
+  no frame over 100 ms in the test runs. PGO profile retrained.
+- The shader cache is rebuilt by this update (once); later updates keep it.
+
 ## 0.76.2-opt16 — 2026-11-18
 - **Inclui tudo do repositório principal das versões v0.76, v0.76.1 e v0.76.2** (menu F1 novo, CPUs antigas, música no
   volume do console, linhas no céu em AMD, 5º colosso no modo PS4 Pro a 60 FPS, correções para processadores Intel).
