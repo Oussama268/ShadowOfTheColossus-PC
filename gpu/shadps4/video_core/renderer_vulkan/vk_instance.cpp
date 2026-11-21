@@ -958,6 +958,14 @@ void Instance::CollectPhysicalMemoryInfo() {
         // We reserve some memory for the system.
         const u64 system_memory = std::min<u64>(total_memory_budget / 8, 1_GB);
         total_memory_budget -= system_memory;
+        // sotc: SOTC_VRAM_BUDGET_MB=<n>, diagnostic: the budget of a smaller card on this one
+        // (3004 = an RX 570 4 GB, fork issue #171), to test the memory limits that follow it.
+        if (const char* v = std::getenv("SOTC_VRAM_BUDGET_MB"); v && std::atoll(v) > 0) {
+            total_memory_budget = static_cast<u64>(std::atoll(v)) << 20;
+            std::fprintf(stderr, "GPU: video memory budget set to %llu MiB (SOTC_VRAM_BUDGET_MB)
+",
+                         static_cast<unsigned long long>(total_memory_budget >> 20));
+        }
         return;
     }
     // Leave at least 8 GB for the system on integrated GPUs.

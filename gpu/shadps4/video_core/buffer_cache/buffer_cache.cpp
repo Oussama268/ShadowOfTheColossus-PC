@@ -3108,9 +3108,30 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
     // only when every page that is not CPU-modified is equal (a mismatch is tried again after
     // 60 s). Shaders reading arena memory through pointers fault an evicted block back in (one
     // frame of zeros); blocks that came back that way stay resident from then on.
-    static const u64 limit = [] {
+    static const u64 limit = [this] {
         const char* v = std::getenv("SOTC_ARENA_EVICT_MB");
-        return (v ? std::strtoull(v, nullptr, 10) : 1536ull) << 20;
+        u64 bytes = (v ? std::strtoull(v, nullptr, 10) : 1536ull) << 20;
+        // sotc: cards of 4 GB or less (budget under 3.5 GiB): the limit is at most a third of
+        // the card's budget. With the launcher's 1536 MiB an RX 570 4 GB (budget 3004 MiB) held
+        // 1344 MiB of arenas next to 1.4 GiB of images and ran 100-200 MiB over its budget for
+        // minutes before its device-lost stops (fork issue #171). SOTC_ARENA_EVICT_SMALL=0:
+        // the limit as given.
+        const u64 budget = instance.GetTotalMemoryBudget();
+        const char* small = std::getenv("SOTC_ARENA_EVICT_SMALL");
+        if (bytes != 0 && budget != 0 && budget < (3584ull << 20) && !(small && small[0] == '0')) {
+            const u64 capped = std::max<u64>((budget / 3) & ~((64ull << 20) - 1), 512ull << 20);
+            if (capped < bytes) {
+                std::fprintf(stderr,
+                             "SOTC arenas: eviction limit %llu -> %llu MiB for this card (budget "
+                             "%llu MiB)
+",
+                             static_cast<unsigned long long>(bytes >> 20),
+                             static_cast<unsigned long long>(capped >> 20),
+                             static_cast<unsigned long long>(budget >> 20));
+                bytes = capped;
+            }
+        }
+        return bytes;
     }();
     static const u64 step = [] {
         const char* v = std::getenv("SOTC_ARENA_EVICT_STEP_MB");
