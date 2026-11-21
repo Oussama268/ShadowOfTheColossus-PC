@@ -164,7 +164,10 @@ void FaultManager::ProcessFaultBuffer() {
     scheduler.DeferOperation([this, mapped, area = current_area] {
         fault_ranges.Clear();
         const u64* fault_buf = std::bit_cast<const u64*>(mapped);
-        const u32 fault_count = fault_buf[0];
+        // sotc: the parser stores at most MaxPageFaults - 1 addresses but keeps counting; past
+        // that the loop read the next areas (stale or zero addresses, block 0 made resident).
+        const u32 fault_count =
+            static_cast<u32>(std::min<u64>(fault_buf[0], MaxPageFaults - 1));
         for (u32 i = 1; i <= fault_count; ++i) {
             fault_ranges.Add(fault_buf[i], sparse_pagesize);
             LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", fault_buf[i]);
@@ -172,8 +175,7 @@ void FaultManager::ProcessFaultBuffer() {
         fault_ranges.ForEach([&](VAddr start, VAddr end) {
             ASSERT_MSG((end - start) <= std::numeric_limits<u32>::max(),
                        "Buffer size is too large");
-            buffer_cache.NoteFaultRebind(start, end - start); // sotc: before the rebind
-            (void)buffer_cache.ObtainBuffer(start, end - start, false);
+            buffer_cache.OnDmaFault(start, end - start); // sotc: rebind, upload, list
         });
         fault_areas[area] = 0;
     });

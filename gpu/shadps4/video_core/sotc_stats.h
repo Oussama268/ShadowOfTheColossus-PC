@@ -207,6 +207,10 @@ inline std::atomic<uint64_t> uploads{0};        ///< SynchronizeMemory copies (C
 inline std::atomic<uint64_t> dma_sweeps{0}, dma_sweep_ranges{0}, dma_sweep_uploading{0};
 /// ... merged runs visited, and time (ns) in all sweeps and in the ones that uploaded nothing.
 inline std::atomic<uint64_t> dma_sweep_runs{0}, dma_sweep_ns{0}, dma_sweep_idle_ns{0};
+/// sotc: SOTC_DMA_TRACKED: bytes listed now, blocks that faulted (all, and those a binding had
+/// already made resident), known ranges listed ahead, listed ranges that expired.
+inline std::atomic<uint64_t> dma_tracked_bytes{0}, dma_faults{0}, dma_faults_resident{0},
+    dma_known_tracks{0}, dma_expired{0};
 inline std::atomic<uint64_t> upload_bytes{0};
 inline std::atomic<uint64_t> render_breaks{0};  ///< EndRendering that closed a render pass
 inline std::atomic<uint64_t> fault_writes{0};       ///< guest write faults on tracked pages
