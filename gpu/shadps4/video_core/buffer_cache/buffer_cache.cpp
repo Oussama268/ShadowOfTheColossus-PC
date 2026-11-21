@@ -153,6 +153,7 @@ BufferCache::~BufferCache() {
         pending_eviction->compare->thread.join();
     }
     std::free(block_last_use);
+    std::free(dma_known_use);
 }
 
 void BufferCache::TickFrame() {
@@ -2319,6 +2320,8 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
     return memory_tracker->IsRegionGpuModified(addr, size);
 }
 
+static bool DmaTracked(); // sotc: SOTC_DMA_TRACKED, see TrackDma
+
 void BufferCache::SynchronizeDmaBuffers() {
     // sotc: SOTC_CULL_QUEUE: a shader reading memory through pointers (scalar loads: reads
     // only, shader_info_collection_pass) may read any range.
@@ -2336,6 +2339,9 @@ void BufferCache::SynchronizeDmaBuffers() {
     }
     const SotcStats::FrameTimer frame_timer{SotcStats::FrameDma};
     fault_process_pending = true;
+    if (DmaTracked()) {
+        ExpireDmaKnown();
+    }
     const u64 uploads_before = SotcStats::uploads.load(std::memory_order_relaxed);
     const auto sweep_start = std::chrono::steady_clock::now();
     u64 ranges = 0;
@@ -2357,14 +2363,18 @@ void BufferCache::SynchronizeDmaBuffers() {
         return std::clamp<u64>(mib ? mib : 16, 1, 64) << 20;
     }();
     if (dma_merge) {
-        if (dma_runs_version != resident_version || dma_runs_arenas != arenas.size()) {
-            dma_runs_version = resident_version;
+        // sotc: SOTC_DMA_TRACKED: the runs follow the listed blocks, not every resident change
+        // (a listing must not cost the binds their resident cache and the fast bind its state).
+        const u64 runs_version = DmaTracked() ? dma_listed_version : resident_version;
+        if (dma_runs_version != runs_version || dma_runs_arenas != arenas.size()) {
+            dma_runs_version = runs_version;
             dma_runs_arenas = arenas.size();
-            dma_runs_ranges = resident_ranges.Size();
+            const bool tracked = DmaTracked();
+            dma_runs_ranges = tracked ? dma_tracked.Size() : resident_ranges.Size();
             dma_runs.clear();
-            for (const auto& range : resident_ranges) {
-                const VAddr device_addr = range.start << block_shift;
-                const u64 size = (range.end - range.start) << block_shift;
+            const auto add_range = [&](u64 range_start, u64 range_end) {
+                const VAddr device_addr = range_start << block_shift;
+                const u64 size = (range_end - range_start) << block_shift;
                 if (!dma_runs.empty()) {
                     auto& run = dma_runs.back();
                     if (run.first + run.second == device_addr &&
@@ -2372,10 +2382,19 @@ void BufferCache::SynchronizeDmaBuffers() {
                         address_space[run.first >> ARENA_PAGE_BITS] ==
                             address_space[device_addr >> ARENA_PAGE_BITS]) {
                         run.second += size;
-                        continue;
+                        return;
                     }
                 }
                 dma_runs.emplace_back(device_addr, size);
+            };
+            if (tracked) {
+                for (const auto& range : dma_tracked) {
+                    add_range(range.start, range.end);
+                }
+            } else {
+                for (const auto& range : resident_ranges) {
+                    add_range(range.start, range.end);
+                }
             }
             dma_full_pending = true;
         }
@@ -2429,12 +2448,23 @@ void BufferCache::SynchronizeDmaBuffers() {
         }
         SotcStats::dma_sweep_runs.fetch_add(dma_runs.size(), std::memory_order_relaxed);
     } else {
-        for (const auto& range : resident_ranges) {
-            const u64 page = range.start >> (ARENA_PAGE_BITS - block_shift);
-            const VAddr device_addr = range.start << block_shift;
-            const u64 size = (range.end - range.start) << block_shift;
+        const auto sync_range = [&](u64 range_start, u64 range_end) {
+            const u64 page = range_start >> (ARENA_PAGE_BITS - block_shift);
+            const VAddr device_addr = range_start << block_shift;
+            const u64 size = (range_end - range_start) << block_shift;
             SynchronizeMemory(address_space[page], device_addr, size, false, false);
             ++ranges;
+        };
+        if (DmaTracked()) {
+            // A copy: a fault handled inside SynchronizeMemory may list a block.
+            const std::vector<Interval> listed(dma_tracked.begin(), dma_tracked.end());
+            for (const Interval& range : listed) {
+                sync_range(range.start, range.end);
+            }
+        } else {
+            for (const auto& range : resident_ranges) {
+                sync_range(range.start, range.end);
+            }
         }
     }
     SotcStats::dma_sweeps.fetch_add(1, std::memory_order_relaxed);
@@ -2537,6 +2567,170 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     return new_arena;
 }
 
+// sotc: SOTC_DMA_TRACKED (default on; 0: as before). Shaders with raw pointer reads (uses_dma)
+// reach guest memory through the BDA page table, and before each of their draws everything they
+// could read had to be current: SynchronizeDmaBuffers swept every resident block, ~1.3 GiB of
+// arena memory at the Shrine, and uploaded whatever the game had written there, used or not
+// (5 of the 12 MB copied per frame at the idle Shrine, 7% of the draw thread; and at an area change
+// the data streamed into once-bound memory). Now a block gets its page table entry only when a
+// raw pointer read touches it: the shader finds no entry, reads zeros that once and marks the
+// fault buffer, as it always did for memory that was not resident; OnDmaFault then lists the
+// block (dma_tracked). The sweeps keep the listed blocks current and nothing else; the rest is
+// uploaded when it is bound, as any buffer. Shaders whose pointer and extent are known list their
+// range before the draw (TrackDmaRange), so their tables never read zeros.
+static bool DmaTracked() {
+    static const bool on = [] {
+        const char* v = std::getenv("SOTC_DMA_TRACKED");
+        return !v || v[0] != '0';
+    }();
+    return on;
+}
+
+void BufferCache::NoteDmaListed() const {
+    u64 blocks = 0;
+    for (const auto& range : dma_tracked) {
+        blocks += range.end - range.start;
+    }
+    SotcStats::dma_tracked_bytes.store(blocks << block_shift, std::memory_order_relaxed);
+}
+
+void BufferCache::TrackDma(u64 first_block, u64 end_block) {
+    if (first_block >= end_block || dma_tracked.Contains(first_block, end_block)) {
+        return;
+    }
+    // The resident parts not listed yet (a part not resident cannot be listed: its read faults).
+    boost::container::small_vector<Interval, 8> added;
+    u64 blocks = 0;
+    dma_tracked.ForEachGap(first_block, end_block, [&](u64 gap_start, u64 gap_end) {
+        resident_ranges.ForEachInRange(gap_start, gap_end, [&](const Backing& backing) {
+            const u64 start = std::max(gap_start, backing.start);
+            const u64 end = std::min(gap_end, backing.end);
+            if (start < end) {
+                added.push_back({start, end});
+                blocks += end - start;
+            }
+        });
+    });
+    if (added.empty()) {
+        return;
+    }
+    boost::container::small_vector<vk::BufferCopy, 8> copies;
+    const auto staging =
+        staging_pool.Request(blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
+    auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
+    u64 offset = staging.offset;
+    for (const Interval& range : added) {
+        for (u64 block = range.start; block < range.end; ++block) {
+            const Buffer* arena = address_space[block >> blocks_per_arena_page_shift];
+            *(bda_addrs++) =
+                arena ? arena->BufferDeviceAddress() + ((block << block_shift) - arena->cpu_addr)
+                      : vk::DeviceAddress{0};
+        }
+        const u64 copy_size = (range.end - range.start) * sizeof(vk::DeviceAddress);
+        copies.emplace_back(offset, range.start * sizeof(vk::DeviceAddress), copy_size);
+        offset += copy_size;
+        dma_tracked.Add(range);
+    }
+    staging.Flush();
+    runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    ++dma_listed_version;
+    NoteDmaListed();
+}
+
+void BufferCache::TrackDmaRange(VAddr addr, u64 size) {
+    if (!DmaTracked() || size == 0 || size > 64_MB) {
+        return;
+    }
+    const u64 first_block = addr >> block_shift;
+    const u64 end_block = (addr + size + block_size - 1) >> block_shift;
+    const u64 num_blocks = u64{blocks_per_arena_page} * NUM_ARENA_PAGES;
+    if (!dma_known_use) {
+        dma_known_use = static_cast<u16*>(std::calloc(num_blocks, sizeof(u16)));
+        ASSERT_MSG(dma_known_use, "No memory for the DMA block use table");
+    }
+    if (end_block > num_blocks) {
+        return;
+    }
+    for (u64 block = first_block; block < end_block; ++block) {
+        dma_known_use[block] = use_epoch;
+    }
+    if (dma_tracked.Contains(first_block, end_block)) {
+        return; // the sweep keeps it current
+    }
+    if (!memory->GetBackingPointer(addr) || !memory->GetBackingPointer(addr + size - 1)) {
+        return;
+    }
+    // GetArena handles a range of two arena pages at most.
+    if ((addr >> ARENA_PAGE_BITS) + 1 < ((addr + size - 1) >> ARENA_PAGE_BITS)) {
+        return;
+    }
+    SotcStats::dma_known_tracks.fetch_add(1, std::memory_order_relaxed);
+    // Whole blocks, as a fault brings them in.
+    (void)ObtainBuffer(first_block << block_shift,
+                       static_cast<u32>((end_block - first_block) << block_shift), false);
+    TrackDma(first_block, end_block);
+}
+
+void BufferCache::OnDmaFault(VAddr addr, u64 size) {
+    const u64 first_block = addr >> block_shift;
+    const u64 end_block = (addr + size + block_size - 1) >> block_shift;
+    SotcStats::dma_faults.fetch_add(end_block - first_block, std::memory_order_relaxed);
+    if (resident_ranges.Contains(first_block, end_block)) {
+        // Resident already, by a binding: before SOTC_DMA_TRACKED this read saw the data.
+        SotcStats::dma_faults_resident.fetch_add(end_block - first_block,
+                                                 std::memory_order_relaxed);
+    }
+    NoteFaultRebind(addr, size); // sotc: before the rebind
+    (void)ObtainBuffer(addr, static_cast<u32>(size), false);
+    if (DmaTracked()) {
+        TrackDma(first_block, end_block);
+        dma_faulted.Add({first_block, end_block});
+    }
+}
+
+void BufferCache::ExpireDmaKnown() {
+    // sotc: the known shaders' tables come out of the game's per-frame allocator, a new block
+    // every few frames: listed for good, the list grew to 36 MiB in two minutes at the Shrine
+    // and the sweeps' cost with it (1-8 -> 10-18 ms a second), on the way back to sweeping
+    // everything. A block listed ahead leaves the list SOTC_DMA_KNOWN_KEEP_S (default 3) seconds
+    // after the last draw that named it; the next one lists it again before it reads. Blocks a
+    // fault listed stay: their reader gives no notice.
+    static const u16 keep = [] {
+        const char* v = std::getenv("SOTC_DMA_KNOWN_KEEP_S");
+        return static_cast<u16>(std::clamp<unsigned long>(v ? std::strtoul(v, nullptr, 10) : 3ul,
+                                                          1ul, 30000ul));
+    }();
+    if (!dma_known_use || dma_expire_epoch == use_epoch) {
+        return;
+    }
+    dma_expire_epoch = use_epoch;
+    boost::container::small_vector<Interval, 16> expired;
+    for (const auto& range : dma_tracked) {
+        u64 run_start = range.end;
+        for (u64 block = range.start; block <= range.end; ++block) {
+            const bool old = block < range.end &&
+                             static_cast<u16>(use_epoch - dma_known_use[block]) > keep &&
+                             !dma_faulted.Contains(block);
+            if (old && run_start == range.end) {
+                run_start = block;
+            } else if (!old && run_start != range.end) {
+                expired.push_back({run_start, block});
+                run_start = range.end;
+            }
+        }
+    }
+    for (const Interval& range : expired) {
+        dma_tracked.Subtract(range.start, range.end);
+        runtime.FillBuffer(bda_pagetable_buffer.get(), range.start * sizeof(vk::DeviceAddress),
+                           (range.end - range.start) * sizeof(vk::DeviceAddress), 0u);
+    }
+    if (!expired.empty()) {
+        ++dma_listed_version;
+        SotcStats::dma_expired.fetch_add(expired.size(), std::memory_order_relaxed);
+        NoteDmaListed();
+    }
+}
+
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
     // sotc: SOTC_RELEASE_DEFER: blocks used again before their release went: released now (the
     // old way), so the deferred unbind cannot take them away from the new use later.
@@ -2595,9 +2789,14 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         placements.push_back(AllocateArenaBlocks(range.end - range.start));
     }
 
+    // sotc: SOTC_DMA_TRACKED: no page table entry for a block a binding makes resident (TrackDma
+    // writes it when a raw pointer read touches the block).
+    const bool list_all = !DmaTracked();
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
-        staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
+        list_all ? staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress),
+                                        MemoryType::HostUncached)
+                 : Vulkan::StagingBufferRef{};
 
     ArenaBinds* binds = BindsForArena(arena);
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
@@ -2622,6 +2821,9 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
             .memoryOffset = memory_block << block_shift,
         });
 
+        if (!list_all) {
+            continue;
+        }
         for (u32 block = 0; block < bind.size; block += block_size) {
             *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
         }
@@ -2630,8 +2832,10 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         offset += copy_size;
     }
 
-    staging.Flush();
-    runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    if (list_all) {
+        staging.Flush();
+        runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    }
 }
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
@@ -3050,11 +3254,23 @@ void BufferCache::ReleaseBlocks(u64 first_block, u64 end_block, bool finish) {
         SotcStats::rb_push_release_waits.fetch_add(1, std::memory_order_relaxed);
     }
     UnbindResident(released);
+    // sotc: SOTC_DMA_TRACKED: a fault handled inside the waits above can list a block of this
+    // range after `released` was collected; no page table entry may outlive the release.
+    if (DmaTracked() && dma_tracked.Overlaps(first_block, end_block)) {
+        runtime.FillBuffer(bda_pagetable_buffer.get(), first_block * sizeof(vk::DeviceAddress),
+                           (end_block - first_block) * sizeof(vk::DeviceAddress), 0u);
+    }
     std::erase_if(hot_readbacks, [&](const HotReadback& hot) {
         return hot.addr < (end_block << block_shift) &&
                (first_block << block_shift) < hot.addr + hot.size;
     });
     resident_ranges.Subtract(first_block, end_block);
+    if (dma_tracked.Overlaps(first_block, end_block)) {
+        dma_tracked.Subtract(first_block, end_block); // sotc: their page table entries are cleared
+        dma_faulted.Subtract(first_block, end_block);
+        ++dma_listed_version;
+        NoteDmaListed();
+    }
     ++resident_version; // sotc: invalidates the merged DMA runs
     // sotc: SOTC_RB_PUSH: a copy of this memory waiting for a guest read must never be applied
     // once the guest unmapped it (it may hold new data by then).
@@ -3148,6 +3364,11 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
     std::vector<std::pair<u16, u64>> order;
     for (const Backing& range : resident_ranges) {
         auto& candidate = candidates[range.start];
+        // sotc: SOTC_DMA_TRACKED: a listed block is read through raw pointers, which no binding
+        // stamps; evicting it gave its reader a frame of zeros before it came back pinned.
+        if (dma_tracked.Overlaps(range.start, range.end)) {
+            candidate.keep = true;
+        }
         for (u64 block = range.start; block < range.end && !candidate.keep; ++block) {
             const u16 age = static_cast<u16>(use_epoch - block_last_use[block]);
             candidate.age = std::min(candidate.age, age);
@@ -3316,6 +3537,12 @@ bool BufferCache::FinishEviction(std::chrono::steady_clock::time_point now, u16 
             return hot.addr < addr + size && addr < hot.addr + hot.size;
         });
         resident_ranges.Subtract(range.start, range.end);
+        if (dma_tracked.Overlaps(range.start, range.end)) {
+            dma_tracked.Subtract(range.start, range.end);
+            dma_faulted.Subtract(range.start, range.end);
+            ++dma_listed_version;
+            NoteDmaListed();
+        }
     }
     if (!released.empty()) {
         UnbindResident(released);

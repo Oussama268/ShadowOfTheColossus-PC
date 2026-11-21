@@ -875,6 +875,23 @@ void VideoOutDriver::Flip(const Request& req) {
                              uploading / seconds, sweep_ns / 1e6 / seconds,
                              idle_ns / 1e6 / seconds);
             }
+            if (const uint64_t listed =
+                    SotcStats::dma_tracked_bytes.load(std::memory_order_relaxed);
+                listed || SotcStats::dma_faults.load(std::memory_order_relaxed)) {
+                const uint64_t faults = SotcStats::dma_faults.exchange(0);
+                const uint64_t faults_resident = SotcStats::dma_faults_resident.exchange(0);
+                const uint64_t known = SotcStats::dma_known_tracks.exchange(0);
+                const uint64_t expired = SotcStats::dma_expired.exchange(0);
+                ReportPrintf(report,
+                             "SOTC DMA listed %llu KiB now; this period: %llu blocks faulted "
+                             "(%llu already resident), %llu known ranges listed ahead, %llu "
+                             "expired\n",
+                             static_cast<unsigned long long>(listed >> 10),
+                             static_cast<unsigned long long>(faults),
+                             static_cast<unsigned long long>(faults_resident),
+                             static_cast<unsigned long long>(known),
+                             static_cast<unsigned long long>(expired));
+            }
             if (const uint64_t images = SotcStats::census_count.load(std::memory_order_relaxed)) {
                 const auto mib = [](const std::atomic<uint64_t>& v) {
                     return static_cast<unsigned long long>(v.load(std::memory_order_relaxed) >> 20);

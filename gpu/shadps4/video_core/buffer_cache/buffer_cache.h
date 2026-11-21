@@ -175,6 +175,13 @@ public:
 
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
+    /// sotc: SOTC_DMA_TRACKED: lists [addr, addr + size) in the BDA page table (and in the DMA
+    /// sweeps) before its first raw pointer read: for shaders whose pointer and extent are known
+    /// (vk_shader_hle.cpp KnownDmaRange). Made resident and uploaded as a binding would be.
+    void TrackDmaRange(VAddr addr, u64 size);
+    /// sotc: a block a shader read through a raw pointer while it was not in the BDA page table
+    /// (fault buffer): made resident, uploaded, and listed from now on.
+    void OnDmaFault(VAddr addr, u64 size);
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
@@ -407,6 +414,19 @@ private:
     /// merged into runs of (device address, bytes). Only rebuilt at the top of a sweep.
     std::vector<std::pair<VAddr, u64>> dma_runs;
     bool dma_full_pending{}; // sotc: the next DMA sweep visits every run (see SynchronizeDmaBuffers)
+    /// sotc: SOTC_DMA_TRACKED: the resident blocks raw pointer reads have touched: the only ones
+    /// with a BDA page table entry, and the only ones the DMA sweeps keep current.
+    IntervalList<> dma_tracked;
+    u64 dma_listed_version{}; ///< bumped when dma_tracked changes (the merged DMA runs follow it)
+    void TrackDma(u64 first_block, u64 end_block);
+    /// sotc: the listed blocks a fault listed (an unknown reader: kept while resident); the others
+    /// were listed ahead for a known shader and leave the list a few seconds after its last use.
+    IntervalList<> dma_faulted;
+    /// sotc: per arena block, the use epoch of the last TrackDmaRange over it (0 = never).
+    u16* dma_known_use{};
+    u16 dma_expire_epoch{};
+    void ExpireDmaKnown();
+    void NoteDmaListed() const; ///< the listed size, for the FPS report
     std::vector<std::pair<VAddr, u64>> dma_spans;
     /// Readback windows requested recently; downloaded together with the next readback.
     struct HotReadback {

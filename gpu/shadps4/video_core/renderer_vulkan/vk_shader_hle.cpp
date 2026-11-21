@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -346,6 +348,80 @@ static bool ExecuteReplicateShaderHLE(const Shader::Info& info,
     if (SotcStats::kCmdStats) SotcStats::inv_hle.fetch_add(count * 4, std::memory_order_relaxed);
     rasterizer.InvalidateMemory(address, count * 4);
     return true;
+}
+
+// sotc: known raw pointer ranges (Lukto02's draw-thread work, upstream PR #308, via
+// Lucas-blip-png's fork f0fd2a5). These shaders read guest memory through a pointer in their user
+// data (uses_dma): the light culling and clustering passes walk a light list whose count is in the
+// user data too, the particle spawner reads a 512-byte curve table. With the pointer and the
+// extent known, the range is listed for raw pointer reads before the draw
+// (BufferCache::TrackDmaRange). SOTC_HLE_57BD9F27=0, SOTC_HLE_FB974C0E=0 and SOTC_HLE_A8403CB5=0
+// leave a family to the fault buffer (its first read of a new block sees zeros).
+static bool DmaHintEnabled(u64 hash) {
+    const auto read = [](const char* name) {
+        const char* v = std::getenv(name);
+        return !v || v[0] != '0';
+    };
+    static const bool lights_cull = read("SOTC_HLE_57BD9F27");
+    static const bool lights_cluster = read("SOTC_HLE_FB974C0E");
+    static const bool particles = read("SOTC_HLE_A8403CB5");
+    switch (hash) {
+    case 0x57bd9f27:
+        return lights_cull;
+    case 0xfb974c0e:
+        return lights_cluster;
+    case 0xa8403cb5:
+    case 0x755ad38f:
+    case 0xcc4d91f3:
+        return particles;
+    default:
+        return false;
+    }
+}
+
+bool KnownDmaRange(const Shader::Info& info, VAddr& address, u64& size) {
+    static constexpr u32 MaxLights = 8192;
+    if (!DmaHintEnabled(info.pgm_hash)) {
+        return false;
+    }
+    const auto& flat = info.FlatBuf();
+    if (info.pgm_hash == 0xa8403cb5 || info.pgm_hash == 0x755ad38f ||
+        info.pgm_hash == 0xcc4d91f3) {
+        // The particle spawner's curve table pointer: user data dwords 16-17, bytes 272..344 read.
+        if (flat.size() <= 17) {
+            return false;
+        }
+        address = (u64{flat[17]} << 32 | flat[16]) & 0xFFFFFFFFFFFFULL;
+        size = 512;
+        static std::atomic<u32> shown{0};
+        if (address != 0 && shown.load(std::memory_order_relaxed) < 2 &&
+            shown.fetch_add(1, std::memory_order_relaxed) < 2) {
+            std::fprintf(stderr, "SOTC hle %08llx dma range %#llx + %llu\n",
+                         static_cast<unsigned long long>(info.pgm_hash),
+                         static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(size));
+        }
+        return address != 0;
+    }
+    u32 count_slot;
+    u64 element;
+    u64 tail; // bytes read past the last element's start
+    switch (info.pgm_hash) {
+    case 0x57bd9f27:
+        count_slot = 0x34, element = 112, tail = 184;
+        break;
+    case 0xfb974c0e:
+        count_slot = 0x9d, element = 224, tail = 256 + 224; // i <= n
+        break;
+    default:
+        return false;
+    }
+    if (flat.size() <= std::max<u32>(count_slot, 0x13) || flat[count_slot] > MaxLights) {
+        return false;
+    }
+    address = (u64{flat[0x13]} << 32 | flat[0x12]) & 0xFFFFFFFFFFFFULL;
+    size = u64{flat[count_slot]} * element + tail + 256; // 256 bytes of slack
+    return address != 0;
 }
 
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,

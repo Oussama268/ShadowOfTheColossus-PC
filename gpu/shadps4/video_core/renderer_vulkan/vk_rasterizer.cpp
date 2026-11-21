@@ -3139,6 +3139,16 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             const SotcStats::SplitTimer textures_split{SotcStats::SplitBindTextures};
             BindTextures(*stage, binding);
         }
+        // sotc: SOTC_DMA_TRACKED: the raw pointer range of a known shader (light lists, the
+        // particle curve table: KnownDmaRange) is listed before the draw, so its first read of a
+        // new block does not see zeros. The sweep below keeps listed blocks current.
+        if (stage->uses_dma) {
+            VAddr dma_addr = 0;
+            u64 dma_size = 0;
+            if (KnownDmaRange(*stage, dma_addr, dma_size)) {
+                buffer_cache.TrackDmaRange(dma_addr, dma_size);
+            }
+        }
         uses_dma |= stage->uses_dma;
     }
 
