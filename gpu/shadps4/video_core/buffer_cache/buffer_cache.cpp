@@ -3339,8 +3339,7 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
             if (capped < bytes) {
                 std::fprintf(stderr,
                              "SOTC arenas: eviction limit %llu -> %llu MiB for this card (budget "
-                             "%llu MiB)
-",
+                             "%llu MiB)\n",
                              static_cast<unsigned long long>(bytes >> 20),
                              static_cast<unsigned long long>(capped >> 20),
                              static_cast<unsigned long long>(budget >> 20));

@@ -962,8 +962,7 @@ void Instance::CollectPhysicalMemoryInfo() {
         // (3004 = an RX 570 4 GB, fork issue #171), to test the memory limits that follow it.
         if (const char* v = std::getenv("SOTC_VRAM_BUDGET_MB"); v && std::atoll(v) > 0) {
             total_memory_budget = static_cast<u64>(std::atoll(v)) << 20;
-            std::fprintf(stderr, "GPU: video memory budget set to %llu MiB (SOTC_VRAM_BUDGET_MB)
-",
+            std::fprintf(stderr, "GPU: video memory budget set to %llu MiB (SOTC_VRAM_BUDGET_MB)\n",
                          static_cast<unsigned long long>(total_memory_budget >> 20));
         }
         return;
