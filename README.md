@@ -1,8 +1,8 @@
-# Shadow of the Colossus — PC native port · v0.76.2-opt17
+# Shadow of the Colossus — PC native port · v0.79
 
 <a href="https://recomplauncher.com/game/shadowofthecolossus-pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-[Releases](../../releases) · [Changelog](CHANGELOG.md)
+**[Linux](#linux)** · [Releases](../../releases) · [Changelog](CHANGELOG.md)
 
 > [!CAUTION]
 > *⚠️*No game or Sony files are included.** You need your own game dump. Since v0.75 the sound
@@ -28,6 +28,9 @@ game needs, in the style of [bloodborne_pc](https://github.com/Supermedo/bloodbo
 
 | Version | Improvements and fixes |
 |---|---|
+| **0.79** | 🖼️ **Intel Arc A-series: black 3D models fixed** (#491). ⚙️ **F1 changes kept when playing through RecompLauncher** (#507). 🧰 Clear message when `boot.bin` cannot be written (#495). 📦 **Package from 149 to 95 MB** (minimal FFmpeg, no numpy). |
+| **0.78** | ⚡ **Lighter draw thread** (Lukto02, from the Lucas-blip-png fork): draws that repeat the same state no longer hash their bind key or copy the shader data every time, and descriptor reuse got its safety review. ⚡ **GPU threads on their own cores on SMT CPUs with 6+ cores** (#464, SotC-Work; Ryzen 5 5600X +6-11%). 🧯 **Running out of video memory no longer closes the game right away** (#293, Lucas-blip-png). A rare allocator crash (`0x499cc`) avoided. |
+| **0.77** | ⚡ **No long hitches after loading a save on SSDs** (the archive read-ahead now runs only on hard disks). 🌑 **Soft shadows/AO around Wander no longer flicker on AMD** (#461, marko0905; the shader cache is rebuilt once). ⚙️ **Settings kept in read-only folders** (#467). ⚡ **Fewer hitches at area changes**: textures the CPU still copied (~13 GB a session) are gathered by the GPU (area entry 7-9 frames over 50 ms → 1 on the test route); compute shaders are translated before they are needed; the shader cache is no longer cleared by every update; the dynamic FPS no longer holds the lower step for 10-15 s after a short dip. 🖥️ Dynamic FPS steps that divide 75/100/165 Hz screens (#454); texture pool reserve off above 1080p, 21:9 included (#455). |
 | **0.76.2-opt17** | **Less copying to the GPU, fewer long hitches.** Before every draw of the light and particle shaders the port re-sent everything the game had written into any buffer memory ever used (about 1.3 GB watched); it now keeps current only the memory those shaders really read (about 7 MB). Idle Shrine (RTX 3060 Laptop): about +2% FPS, 12 -> 3-8 MB copied per frame; ride benchmark: same FPS, no frame over 100 ms in the test runs. **DLSS without Streamline** (from Lucas-blip-png's fork): with frame generation off, DLSS calls the driver directly, which also avoids the Low Latency Mode slowdown. From the main repository's newer commits: the shader cache is kept across updates, compute shaders are translated ahead, dynamic FPS recovers sooner after an area change. PGO profile retrained. |
 | **0.76.2-opt16** | Everything from the main repository's v0.76, v0.76.1 and v0.76.2 (new F1 menu, older CPUs without BMI1/LZCNT/MOVBE, music at the console's level, sky lines on AMD fixed, 5th colossus fix in PS4 Pro 60 FPS mode, Intel CPU fixes), plus a faster texture binding step: a draw stage whose textures are the same as last time reuses what they resolved to instead of looking each one up again (the texture memo of Lukto02's PR #308, via Lucas-blip-png's fork). Idle Shrine (RTX 3060 Laptop, 720p to 1080p): about +1.5% FPS; ride and colossi unchanged. |
 | **0.76.2** | 🛠️ **Intel CPUs: the hero falling through the floor and the crash at the title screen fixed** (since 0.76): the CPU patches lost the game's function list once the linked modules' lists were read, so a stack-protection patch was not applied. |
@@ -162,6 +165,41 @@ The patch modes (60 FPS, 16x filtering) apply to EU 1.01 and US 1.00 (the same e
 other versions run at 30 FPS. Each release keeps its own saves (`user/savedata/1/<title ID>`),
 and only DLC of the same region is used.
 
+### Linux
+
+A native Linux port, no Wine or Proton: the same game and video core, with the runtime using
+Linux signals in place of Windows exceptions.
+
+| GPU | Status |
+|---|---|
+| **AMD** | Works (tested on Fedora): the game starts and renders the intro. |
+| **NVIDIA** | **Needs testing.** |
+| **Intel** | **Needs testing.** |
+
+On NVIDIA or Intel, please open an issue with the result, your GPU model, driver version and
+`~/.local/share/sotc-pc/last_run.log`.
+
+**Usage (AppImage):**
+
+```
+chmod +x SotC-PC-*-linux-x86_64.AppImage
+./SotC-PC-*-linux-x86_64.AppImage            # the launcher: settings, then Play
+./SotC-PC-*-linux-x86_64.AppImage --play     # the game with the launcher's settings (Steam launch options)
+./SotC-PC-*-linux-x86_64.AppImage --setup    # without the launcher: picks the game and sound folders again
+```
+
+- The AppImage opens the same launcher as on Windows (FPS, PS4 Pro mode, upscaler, textures,
+  controls, saves...), with its own Python and Tk inside: nothing to install. Without a display
+  (a terminal, SSH) it starts the game from `sotc.ini` as before. A `sotc.ini` written by hand
+  is read into the launcher on its first start.
+- Requirements: x86-64 Linux with glibc 2.38 or newer (Fedora 39+, Ubuntu 24.04+) and a Vulkan
+  1.3 driver (Mesa or NVIDIA). Works on Wayland (the launcher through XWayland) and X11.
+- The sound modules are optional (the built-in mixer plays the sound); when shadPS4's folder has them (`~/.local/share/shadPS4/sys_modules`) they are found automatically.
+- Settings, saves and the logs live in `~/.local/share/sotc-pc/`. The `sotc.ini` options
+  (resolution, FSR, fullscreen, language, 60 FPS, controls) are listed in
+  [docs/sotc/LINUX.md](docs/sotc/LINUX.md); the launcher's settings take precedence over them.
+- Building and making the AppImage: [Building](#building).
+
 ### Launcher features
 
 Game library and automatic search, shadPS4 save import, 720p–4K output (the game renders at
@@ -182,6 +220,8 @@ with `user/last_run.log`.
 
 ## Building
 
+### Windows
+
 Windows with [MSYS2](https://www.msys2.org/) (CLANG64); packages:
 [packaging/windows/README.md](packaging/windows/README.md). To freeze `SotC.exe`: a Windows
 Python with PyInstaller and Pillow (`WINPYTHON`).
@@ -190,6 +230,56 @@ Python with PyInstaller and Pillow (`WINPYTHON`).
 bash build.sh                              # out/bb-probe.exe
 bash packaging/windows/package_sotc.sh     # dist/SotC-PC.zip
 ```
+
+### Linux
+
+Precisa de / needs GCC 14+ (C++23), CMake, Ninja, Python 3, glslang, SDL3 e / and Vulkan
+headers 1.4+. O FFmpeg das distribuições não serve / distribution FFmpeg won't do: o do Fedora
+vem sem H.264/HEVC (os vídeos do jogo / the game's videos), e o do Ubuntu arrasta ~100
+bibliotecas para a AppImage / drags ~100 libraries into the AppImage. O
+`packaging/linux/build_ffmpeg.sh` compila um FFmpeg mínimo / builds a minimal one into
+`out/ffmpeg`, que o / which `build.sh` usa sozinho / picks up by itself.
+
+**Fedora (43+):**
+
+```
+sudo dnf install gcc gcc-c++ make cmake ninja-build pkgconf-pkg-config python3 python3-tkinter python3-pillow-tk git nasm patchelf \
+    vulkan-headers vulkan-loader-devel glslang VulkanMemoryAllocator-devel SDL3-devel \
+    fmt-devel boost-devel robin-map-devel xxhash-devel zydis-devel libX11-devel
+git submodule update --init --recursive
+bash packaging/linux/build_ffmpeg.sh        # out/ffmpeg (uma vez / once)
+./build.sh                                  # out/bb-probe, out/gpu/libbbgpu.so
+./sotc.sh                                   # roda / runs (sotc.ini: SOTC_GAME_DIR, SOTC_SYS_MODULES)
+bash packaging/linux/build_appimage.sh      # dist/SotC-PC-<versão>-linux-x86_64.AppImage
+```
+
+**Ubuntu 24.04:** o GCC 13, o SDL e os headers do Vulkan do sistema são antigos / the system
+GCC 13, SDL and Vulkan headers are too old:
+
+```
+sudo apt install build-essential gcc-14 g++-14 cmake ninja-build pkg-config python3 python3-tk python3-pil python3-pil.imagetk git nasm \
+    patchelf libvulkan-dev glslang-tools libvulkan-memory-allocator-dev libfmt-dev libboost-dev \
+    libxxhash-dev libzydis-dev libx11-dev libxext-dev libwayland-dev libxkbcommon-dev \
+    libpulse-dev libasound2-dev
+# SDL3, Vulkan-Headers e / and robin-map da fonte / from source (cmake + install):
+#   https://github.com/libsdl-org/SDL (release-3.2.x), https://github.com/KhronosGroup/Vulkan-Headers,
+#   https://github.com/Tessil/robin-map
+bash packaging/linux/build_ffmpeg.sh
+CC=gcc-14 CXX=g++-14 CPATH=/usr/local/include ./build.sh
+bash packaging/linux/build_appimage.sh
+```
+
+**NixOS:** `./build.sh` entra sozinho no / enters `shell.nix` by itself (FFmpeg do Nix / Nix's FFmpeg).
+
+Testes / tests: `./build.sh --test`. A AppImage leva o loader, a biblioteca de GPU, os scripts, o
+lançador com o Python, o Tcl/Tk e o Pillow da máquina de build e as bibliotecas que eles usam, menos o
+sistema base (glibc, libstdc++, loader do Vulkan, fontconfig, freetype) e as que o driver de vídeo
+e o servidor de som do sistema carregam (Wayland, X11/xcb, libdrm, gbm, expat, zlib, zstd, PipeWire, ALSA) / The AppImage carries the
+loader, GPU library, scripts, the launcher with the build machine's Python, Tcl/Tk and Pillow, and their
+libraries except the base system (glibc, libstdc++, Vulkan loader, fontconfig, freetype) and those
+the host's graphics driver and sound server load (Wayland, X11/xcb, libdrm, gbm, expat, zlib, zstd,
+PipeWire, ALSA). Precisa de / needs `patchelf`; o `appimagetool` é baixado em /
+is downloaded into `out/tools` (ou / or `APPIMAGETOOL=<caminho / path>`).
 
 Packaging refuses any `.sprx`/`.prx`: Sony firmware never goes into the package. Test tools:
 `tools/`. Diagnostic variables: [docs/sotc/README-SotC.md](docs/sotc/README-SotC.md).
