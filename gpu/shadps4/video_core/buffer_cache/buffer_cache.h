@@ -548,6 +548,8 @@ private:
     std::unordered_map<u64, std::chrono::steady_clock::time_point> evict_retry;
     /// sotc: arena memory in use (blocks handed out of the chunks), in bytes.
     u64 ArenaUsedBytes() const noexcept;
+    /// sotc: video memory held by arena chunks (the device-local ones), used or not.
+    u64 ArenaAllocatedBytes() const noexcept;
     u16 use_epoch{1};
     /// sotc: sets use_epoch from the clock (once per submit and per eviction check).
     void AdvanceUseEpoch(std::chrono::steady_clock::time_point now) noexcept {
