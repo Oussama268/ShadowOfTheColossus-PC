@@ -3055,25 +3055,43 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
 
 std::pair<vk::DeviceMemory, u64> BufferCache::AllocateArenaBlocks(u64 blocks) {
     // Room in a chunk of video memory, then in a chunk of system memory.
+    // sotc: SOTC_ARENA_PACK (default on): blocks go to the fullest chunk with room, not the
+    // first one. First fit spread what eviction freed as holes over every chunk, and a chunk goes
+    // back to the driver only when empty: on a 4 GB card the chunks kept holding 1.2-1.3 GiB with
+    // 700-960 MiB in use (fork issue #171). Packing leaves the emptier chunks to drain.
+    static const bool pack = [] {
+        const char* v = std::getenv("SOTC_ARENA_PACK");
+        return !v || v[0] != '0';
+    }();
     const auto take = [&](u32 memory_type) -> std::optional<std::pair<vk::DeviceMemory, u64>> {
+        ArenaChunk* best = nullptr;
+        std::map<u64, u64>::iterator best_run;
         for (auto& chunk : arena_chunks) {
-            if (chunk->memory_type != memory_type) {
+            if (chunk->memory_type != memory_type ||
+                (best && chunk->used_blocks <= best->used_blocks)) {
                 continue;
             }
             for (auto it = chunk->free_runs.begin(); it != chunk->free_runs.end(); ++it) {
-                if (it->second < blocks) {
-                    continue;
+                if (it->second >= blocks) {
+                    best = chunk.get();
+                    best_run = it;
+                    break;
                 }
-                const auto [start, length] = *it;
-                chunk->free_runs.erase(it);
-                if (length > blocks) {
-                    chunk->free_runs.emplace(start + blocks, length - blocks);
-                }
-                chunk->used_blocks += blocks;
-                return std::make_pair(chunk->memory, start);
+            }
+            if (best && !pack) {
+                break;
             }
         }
-        return std::nullopt;
+        if (!best) {
+            return std::nullopt;
+        }
+        const auto [start, length] = *best_run;
+        best->free_runs.erase(best_run);
+        if (length > blocks) {
+            best->free_runs.emplace(start + blocks, length - blocks);
+        }
+        best->used_blocks += blocks;
+        return std::make_pair(best->memory, start);
     };
     vk::Result last_result = vk::Result::eSuccess;
     const auto grow = [&](u32 memory_type, bool exact = false)
@@ -3157,6 +3175,20 @@ u64 BufferCache::ArenaUsedBytes() const noexcept {
     u64 blocks = 0;
     for (const auto& chunk : arena_chunks) {
         blocks += chunk->used_blocks;
+    }
+    return blocks << block_shift;
+}
+
+u64 BufferCache::ArenaAllocatedBytes() const noexcept {
+    u64 blocks = 0;
+    for (const auto& chunk : arena_chunks) {
+        if (chunk->memory_type != arena_memory_type_index) {
+            continue; // system memory fallback: not video memory
+        }
+        blocks += chunk->used_blocks;
+        for (const auto& [run_start, run_blocks] : chunk->free_runs) {
+            blocks += run_blocks;
+        }
     }
     return blocks << block_shift;
 }
@@ -3391,9 +3423,36 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
     // the chunks fill in the first seconds of a load, evicted blocks go back to their 64 MiB
     // chunk, and a chunk returns to the driver only when empty. Holding such a budget needs
     // chunks that empty (compaction, or blocks placed by age), not a lower limit.
-    static const u64 limit = [] {
+    static const u64 limit = [this] {
         const char* v = std::getenv("SOTC_ARENA_EVICT_MB");
-        return (v ? std::strtoull(v, nullptr, 10) : 1536ull) << 20;
+        u64 bytes = (v ? std::strtoull(v, nullptr, 10) : 1536ull) << 20;
+        // sotc: cards of 4 GB or less (budget under 3.5 GiB): at most a third of the budget
+        // (960 MiB on an RX 570 4 GB, budget 3004 MiB, fork issue #171: 1.3 GiB of arenas next to
+        // 1.4 GiB of images ran it over its budget for minutes before its device-lost stops).
+        // It holds only with the chunk-aware eviction below. SOTC_ARENA_EVICT_SMALL=0: as given.
+        const u64 budget = instance.GetTotalMemoryBudget();
+        const char* small = std::getenv("SOTC_ARENA_EVICT_SMALL");
+        if (bytes != 0 && budget != 0 && budget < (3584ull << 20) && !(small && small[0] == '0')) {
+            const u64 capped = std::max<u64>((budget / 3) & ~((64ull << 20) - 1), 512ull << 20);
+            if (capped < bytes) {
+                std::fprintf(stderr,
+                             "SOTC arenas: eviction limit %llu -> %llu MiB for this card (budget "
+                             "%llu MiB)\n",
+                             static_cast<unsigned long long>(bytes >> 20),
+                             static_cast<unsigned long long>(capped >> 20),
+                             static_cast<unsigned long long>(budget >> 20));
+                bytes = capped;
+            }
+        }
+        return bytes;
+    }();
+    // sotc: SOTC_ARENA_EVICT_CHUNKS (default on): the limit is held against the video memory the
+    // chunks hold (used or not), and eviction empties whole chunks: first the chunks whose every
+    // resident range may go, the emptiest of them first. The coldest-first order freed blocks
+    // all over the chunks and none of them emptied (#171).
+    static const bool by_chunk = [] {
+        const char* v = std::getenv("SOTC_ARENA_EVICT_CHUNKS");
+        return !v || v[0] != '0';
     }();
     static const u64 step = [] {
         const char* v = std::getenv("SOTC_ARENA_EVICT_STEP_MB");
@@ -3413,7 +3472,8 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
     }
     next_evict_check = now + std::chrono::seconds(2);
     AdvanceUseEpoch(now);
-    const u64 resident = ArenaUsedBytes();
+    const u64 used = ArenaUsedBytes();
+    const u64 resident = by_chunk ? std::max(used, ArenaAllocatedBytes()) : used;
     if (limit == 0 || resident <= limit) {
         return false;
     }
@@ -3461,6 +3521,32 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
         return false;
     }
     std::ranges::sort(order, std::greater{});
+    if (by_chunk) {
+        // Per chunk: blocks in use and blocks that may go. A chunk whose every block may go is
+        // emptied first (the emptiest of those first), then the rest, coldest first as before.
+        struct ChunkUse {
+            u64 used{}, free_to_go{};
+        };
+        std::unordered_map<VkDeviceMemory, ChunkUse> chunk_use;
+        for (const auto& chunk : arena_chunks) {
+            chunk_use[static_cast<VkDeviceMemory>(chunk->memory)].used = chunk->used_blocks;
+        }
+        for (const auto& [age, key] : order) {
+            for (const Backing& range : candidates[key].ranges) {
+                chunk_use[static_cast<VkDeviceMemory>(range.memory)].free_to_go +=
+                    range.end - range.start;
+            }
+        }
+        const auto rank = [&](u64 key) {
+            const auto& use =
+                chunk_use[static_cast<VkDeviceMemory>(candidates[key].ranges.front().memory)];
+            const bool whole = use.free_to_go >= use.used;
+            return std::make_pair(whole ? 0 : 1, whole ? use.used : 0);
+        };
+        std::ranges::stable_sort(order, [&](const auto& a, const auto& b) {
+            return rank(a.second) < rank(b.second);
+        });
+    }
 
     // Read the coldest allocations back, up to `step` bytes of blocks.
     std::vector<EvictChoice> chosen;
