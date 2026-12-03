@@ -3097,7 +3097,22 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateArenaBlocks(u64 blocks) {
     const auto grow = [&](u32 memory_type, bool exact = false)
         -> std::optional<std::pair<vk::DeviceMemory, u64>> {
         // exact: only the asked size, for a nearly full card that has no 64 MiB left (#137).
-        const u64 chunk_blocks = exact ? blocks : std::max<u64>(ARENA_CHUNK_SIZE >> block_shift, blocks);
+        // sotc: chunk size: ARENA_CHUNK_SIZE, 16 MiB on cards of 4 GB or less (budget under
+        // 3.5 GiB), SOTC_ARENA_CHUNK_MB to choose. Smaller chunks drain sooner: on a 4 GB budget
+        // the 64 MiB chunks held ~430 MiB of holes, a few live blocks in each, while all they
+        // held had been used in the last seconds (#171). 16 MiB: over budget in 11 of 58 memory
+        // reports of the ride instead of 27, same frame rate.
+        static const u64 chunk_size = [this] {
+            const char* v = std::getenv("SOTC_ARENA_CHUNK_MB");
+            const u64 mb = v ? std::strtoull(v, nullptr, 10) : 0;
+            if (mb >= 4 && mb <= 256) {
+                return std::bit_floor(mb) << 20;
+            }
+            const u64 budget = instance.GetTotalMemoryBudget();
+            return budget != 0 && budget < (3584ull << 20) ? u64{16_MB} : ARENA_CHUNK_SIZE;
+        }();
+        const u64 chunk_blocks =
+            exact ? blocks : std::max<u64>(chunk_size >> block_shift, blocks);
         const vk::MemoryAllocateInfo alloc_info = {
             .allocationSize = chunk_blocks << block_shift,
             .memoryTypeIndex = memory_type,
@@ -3489,31 +3504,81 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
     std::unordered_map<u64, Candidate> candidates;
     std::erase_if(evict_retry, [&](const auto& entry) { return entry.second <= now; });
     std::vector<std::pair<u16, u64>> order;
+    // sotc: SOTC_ARENA_DIAG=1: per keep reason, the blocks it holds, and how many chunks have
+    // nothing but evictable blocks (could be emptied), every 10th check.
+    static const bool diag = [] {
+        const char* v = std::getenv("SOTC_ARENA_DIAG");
+        return v && v[0] == '1';
+    }();
+    enum Why { Listed, Young, Pinned, GpuMod, Retry, Big, NumWhy };
+    std::array<u64, NumWhy> why_blocks{};
+    std::unordered_map<VkDeviceMemory, u64> chunk_kept;
     for (const Backing& range : resident_ranges) {
         auto& candidate = candidates[range.start];
+        int why = -1;
         // sotc: SOTC_DMA_TRACKED: a listed block is read through raw pointers, which no binding
         // stamps; evicting it gave its reader a frame of zeros before it came back pinned.
         if (dma_tracked.Overlaps(range.start, range.end)) {
             candidate.keep = true;
+            why = Listed;
         }
         for (u64 block = range.start; block < range.end && !candidate.keep; ++block) {
             const u16 age = static_cast<u16>(use_epoch - block_last_use[block]);
             candidate.age = std::min(candidate.age, age);
             candidate.keep = age < idle_epochs;
+            if (candidate.keep) {
+                why = Young;
+            }
         }
         const VAddr addr = range.start << block_shift;
         const u64 size = (range.end - range.start) << block_shift;
-        candidate.keep = candidate.keep || pinned_ranges.Overlaps(range.start, range.end) ||
-                         memory_tracker->IsRegionGpuModified(addr, size) ||
-                         [&] {
-                             std::shared_lock gpu_modified_lock{gpu_modified_mutex};
-                             return gpu_modified_ranges.Intersects(addr, size);
-                         }() ||
-                         evict_retry.contains(range.start) || size > step;
+        if (!candidate.keep) {
+            if (pinned_ranges.Overlaps(range.start, range.end)) {
+                why = Pinned;
+            } else if (memory_tracker->IsRegionGpuModified(addr, size) || [&] {
+                           std::shared_lock gpu_modified_lock{gpu_modified_mutex};
+                           return gpu_modified_ranges.Intersects(addr, size);
+                       }()) {
+                why = GpuMod;
+            } else if (evict_retry.contains(range.start)) {
+                why = Retry;
+            } else if (size > step) {
+                why = Big;
+            }
+            candidate.keep = why >= 0;
+        }
+        if (diag && why >= 0) {
+            why_blocks[why] += range.end - range.start;
+            chunk_kept[static_cast<VkDeviceMemory>(range.memory)] += range.end - range.start;
+        }
         candidate.bytes = size;
         candidate.ranges.push_back(range);
         if (!candidate.keep) {
             order.emplace_back(candidate.age, range.start);
+        }
+    }
+    if (diag) {
+        static u32 checks = 0;
+        if (checks++ % 10 == 0) {
+            u32 emptiable = 0, chunks = 0;
+            for (const auto& chunk : arena_chunks) {
+                if (chunk->memory_type != arena_memory_type_index) {
+                    continue;
+                }
+                ++chunks;
+                emptiable += chunk_kept[static_cast<VkDeviceMemory>(chunk->memory)] == 0;
+            }
+            const auto mib = [&](u64 blocks) {
+                return static_cast<unsigned long long>((blocks << block_shift) >> 20);
+            };
+            std::fprintf(stderr,
+                         "SOTC ARENA DIAG: used %llu MiB, chunks %u (%llu MiB), emptiable %u; kept "
+                         "MiB: listed %llu young %llu pinned %llu gpu-written %llu retry %llu big "
+                         "%llu\n",
+                         static_cast<unsigned long long>(ArenaUsedBytes() >> 20), chunks,
+                         static_cast<unsigned long long>(ArenaAllocatedBytes() >> 20), emptiable,
+                         mib(why_blocks[Listed]), mib(why_blocks[Young]), mib(why_blocks[Pinned]),
+                         mib(why_blocks[GpuMod]), mib(why_blocks[Retry]), mib(why_blocks[Big]));
         }
     }
     if (order.empty()) {
