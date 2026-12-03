@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.79 — 2026-11-30
+- 🖼️ **Intel Arc A-series (A380/A580/A750/A770): modelos 3D pretos corrigidos** (#491): essas placas não têm o recurso de interpolação que o jogo usa (fragment shader barycentrics), como as GTX 10xx. A emulação por geometry shader, que só ligava no driver da NVIDIA, agora liga também no driver da Intel no Windows e no Mesa (ANV) no Linux, só quando o driver não tem o recurso. NVIDIA, AMD e Arc B-series sem mudança. `SOTC_BARYCENTRIC_GS=0` desliga, `=1` força em outro driver.
+- ⚙️ **Menu F1 salva as opções quando o jogo abre pelo RecompLauncher** (#507): aberto direto (`--play`) antes de o lançador do port ter sido aberto alguma vez, o arquivo de configurações ainda não existia e o menu F1 descartava as mudanças sem avisar. Agora o arquivo é criado ao abrir o jogo, e o F1 cria um se ainda faltar.
+- 🧰 **Mensagem clara quando a preparação não consegue gravar o `boot.bin`** (#495): o log diz para fechar o jogo se ainda estiver aberto e conferir arquivo somente leitura, OneDrive, Arquivos de Programas ou antivírus.
+- 📦 **Pacote de 149 para 95 MB**: o FFmpeg completo do MSYS2 (mais de 90 DLLs de codificadores, TLS, SVG que o jogo nunca carrega) deu lugar a um FFmpeg mínimo, e o lançador não leva mais o numpy.
+
+### English
+- 🖼️ **Intel Arc A-series (A380/A580/A750/A770): black 3D models fixed** (#491): these cards lack fragment shader barycentrics, the interpolation feature the game relies on, like GTX 10xx. The geometry-shader emulation, which only turned on with NVIDIA's driver, now also turns on with Intel's Windows driver and Mesa (ANV) on Linux, only when the driver lacks the feature. No change on NVIDIA, AMD or Arc B-series. `SOTC_BARYCENTRIC_GS=0` turns it off, `=1` forces it on another driver.
+- ⚙️ **The F1 menu keeps its changes when the game starts from RecompLauncher** (#507): started directly (`--play`) before the port's launcher had ever been opened, the settings file did not exist and F1 dropped every change silently. The file is now created when the game starts, and F1 creates one if it is still missing.
+- 🧰 **A clear message when preparing the game cannot write `boot.bin`** (#495): the log says to close the game if it is still open and to check for a read-only file, OneDrive, Program Files or the antivirus.
+- 📦 **Package from 149 to 95 MB**: MSYS2's full FFmpeg (over 90 DLLs of encoders, TLS, SVG the game never loads) is replaced by a minimal one, and the launcher no longer carries numpy.
+
+## Não lançado
+- 🧰 **Mensagem clara quando a preparação não consegue gravar o `boot.bin`** (#495): em vez de só `[Errno 13] Permission denied`, o log diz para fechar o jogo se ainda estiver aberto e conferir se o arquivo é somente leitura ou se a pasta está no OneDrive, em Arquivos de Programas ou bloqueada pelo antivírus.
+
+### English
+- 🧰 **A clear message when preparing the game cannot write `boot.bin`** (#495): instead of a bare `[Errno 13] Permission denied`, the log says to close the game if it is still open and to check for a read-only file or a port folder inside OneDrive, Program Files or one the antivirus blocks.
+
+## 0.78 — 2026-11-25
+- ⚡ **Threads da GPU em núcleos próprios em processadores com SMT** (#464, SotC-Work): em CPUs com SMT e 6 ou mais núcleos (Ryzen 5 5600X, i5-12400F...), o draw, o processador de comandos e o gravador ficam cada um num núcleo físico só deles, longe dos workers do jogo (+6–11% no 5600X do autor). Desligado em CPUs híbridas (Intel 12ª geração e acima com núcleos E); `SOTC_PIN=0` desliga, `=1` força. Também: queda rara no alocador do jogo (`0x499cc`) evitada, e o jogo não fecha mais quando o Windows recusa criar uma thread.
+- ⚡ **Thread de desenho mais leve** (Lukto02, do fork do Lucas-blip-png): desenhos que repetem o mesmo estado não calculam mais um hash nem copiam os dados do shader a cada operação (`SOTC_DRAWREPLAY=0` volta o antigo). Junto, a revisão do reaproveitamento de descritores (`SOTC_FAST_BIND`): ele não reaproveita mais um bind quando a memória mudou durante o bind ou quando um passo auxiliar trocou os descritores. Conferido em 45 milhões de comparações sem nenhuma diferença.
+- 🧯 **Memória de vídeo esgotada não fecha mais o jogo de cara** (#293, Lucas-blip-png): quando o driver diz que falta memória para um buffer, o port tenta de novo sem memória dedicada e, por último, na RAM do sistema (mais lento, mas sem queda).
+
+### English
+- ⚡ **GPU threads on their own cores on SMT CPUs** (#464, SotC-Work): on CPUs with SMT and 6 or more cores (Ryzen 5 5600X, i5-12400F...), the draw thread, the command processor and the recorder each get a physical core of their own, away from the game's workers (+6-11% on the author's 5600X). Off on hybrid CPUs (Intel 12th gen and later with E-cores); `SOTC_PIN=0` turns it off, `=1` forces it. Also: a rare crash in the game's allocator (`0x499cc`) is avoided, and the game no longer closes when Windows refuses to create a thread.
+- ⚡ **Lighter draw thread** (Lukto02, from Lucas-blip-png's fork): draws that repeat the same state no longer hash their bind key or copy the shader data on every operation (`SOTC_DRAWREPLAY=0` restores the old path). Together with the review of descriptor reuse (`SOTC_FAST_BIND`): a bind is no longer reused when memory changed during the bind or a helper pass replaced the descriptors. Checked over 45 million comparisons with no difference.
+- 🧯 **Running out of video memory no longer closes the game right away** (#293, Lucas-blip-png): when the driver reports no memory for a buffer, the port tries again without dedicated memory and, last, in system RAM (slower, but no crash).
+
+## 0.77 — 2026-11-23
+- ⚡ **Sem as travadas longas logo depois de carregar o save (PCs com SSD)**: a leitura antecipada dos arquivos do jogo (13,7 GB) corria por cima da carga do save e deixava quadros de 150–320 ms. Agora ela só liga quando a pasta do jogo está num HD mecânico (`SOTC_PREFETCH=1` força, `=0` desliga). Na rota de teste o menor FPS logo após a carga subiu de 30 para ~43.
+- 🌑 **Sombras suaves e oclusão em volta do Wander piscando ou faltando em placas AMD** (#461, marko0905): o tradutor de shaders lia o endereço errado para os dados das cápsulas dos personagens. Conferido sem diferença na NVIDIA. **O cache de shaders é refeito na primeira abertura.**
+- ⚙️ **Configurações que voltavam ao padrão** (#467): com a pasta do port somente leitura (Program Files, OneDrive, aberto de dentro do .zip), o lançador salvava num arquivo e lia de outro, e o menu F1 não salvava. Agora os dois usam o mesmo arquivo (o da pasta `user` ou, se ela não aceita gravação, o de `%APPDATA%`), e o menu F1 avisa no log se não conseguir salvar.
+- ⚡ **Menos travadas na troca de área**:
+  - **Texturas juntadas pela GPU** (`SOTC_TEX_GATHER`, PCs com 24 GB de RAM ou mais, junto da leitura direta): as texturas guardadas em vários pedaços de memória ou cruzando dois blocos (~13 GB por sessão) eram copiadas pela CPU no meio do desenho. Agora a GPU junta os pedaços. Na rota de teste, a entrada de área caiu de 7–9 quadros acima de 50 ms para 1.
+  - **Shaders de compute traduzidos antes** (`SOTC_COMPUTE_PREFETCH`): um shader novo vai para as threads de tradução antes de o quadro precisar dele, em vez de travar o processador de comandos. Com o cache vazio, quadros acima de 50 ms de 94 para 67.
+  - **O cache de shaders não é mais apagado a cada atualização**: só quando a tradução dos shaders muda. Antes, cada atualização fazia todo mundo recompilar tudo e travar em cada área nova. `SOTC_CACHE_CLEAR_EVERY_UPDATE=1` volta ao antigo.
+  - **FPS dinâmico**: só desce para o degrau depois de 5 s abaixo de 50 FPS (era 1,5 s) e tenta 60 de novo depois de 4 s (era 10 s), dobrando a cada tentativa até 10 s. A queda curta de uma troca de área não vira mais 10–15 s presos em 48.
+- 🖥️ **FPS dinâmico em telas de 75/100/165 Hz** (#454): o degrau agora divide a taxa da tela (75 Hz → 37,5, 100 Hz → 50, 165 Hz → 41,25; 60/120/144/240 Hz iguais). Antes caía para 30, com ritmo irregular.
+- 🖼️ **Texturas em 21:9 e acima de 1080p** (#455): a reserva do reservatório de texturas fica em 0 em qualquer resolução acima de 1920×1080 (era só acima de 4,2 milhões de pixels). Em 2560×1080 as texturas chegam ao detalhe máximo.
+- Diagnóstico (desligado por padrão): `SOTC SCREEN FPS` (o menor FPS da tela a cada segundo), `SOTC_GPU_TIMES`, `SOTC_TICKWATCH`, `SOTC_SYNC_COMPILE_LOG`, `SOTC_PROFILE_TRIGGER_FPS`. Testes sem ganho ficam desligados atrás das chaves (`SOTC_CULL_QUEUE`, `SOTC_RB_GROUP`, `SOTC_RB_PUSH`, `SOTC_RB_SAFEPOINT`, `SOTC_IDLE_FLUSH`).
+
+### English
+- ⚡ **No more long hitches right after loading a save (PCs with an SSD)**: the read-ahead of the game archives (13.7 GB) ran on top of the save's load and left frames of 150-320 ms. It now starts only when the game folder is on a hard disk (`SOTC_PREFETCH=1` forces it, `=0` turns it off). On the test route the lowest FPS right after the load went from 30 to ~43.
+- 🌑 **Soft shadows and ambient occlusion around Wander flickering or missing on AMD cards** (#461, marko0905): the shader translator read the wrong address for the characters' capsule records. Checked with no difference on NVIDIA. **The shader cache is rebuilt on the first start.**
+- ⚙️ **Settings that went back to their defaults** (#467): with a read-only port folder (Program Files, OneDrive, started from inside the .zip), the launcher saved to one file and loaded another, and the F1 menu could not save. Both now use the same file (the `user` folder, or `%APPDATA%` when it cannot be written), and the F1 menu logs it if a save fails.
+- ⚡ **Fewer hitches at area changes**:
+  - **Textures gathered by the GPU** (`SOTC_TEX_GATHER`, PCs with 24 GB of RAM or more, with direct reads): textures stored in several memory pieces or across two blocks (~13 GB a session) were copied by the CPU in the middle of drawing. The GPU now gathers the pieces. On the test route, an area entry went from 7-9 frames over 50 ms to 1.
+  - **Compute shaders translated ahead** (`SOTC_COMPUTE_PREFETCH`): a new shader goes to the translation threads before the frame needs it, instead of stalling the command processor. With an empty cache, frames over 50 ms went from 94 to 67.
+  - **The shader cache is no longer cleared by every update**: only when shader translation changes. Before, every update made everyone translate every shader again and stutter at each new area. `SOTC_CACHE_CLEAR_EVERY_UPDATE=1` restores the old behaviour.
+  - **Dynamic FPS**: it steps down only after 5 s under 50 FPS (was 1.5 s) and tries 60 again after 4 s (was 10 s), doubled after each try up to 10 s. A short area-change dip no longer turns into 10-15 s held at 48.
+- 🖥️ **Dynamic FPS on 75/100/165 Hz screens** (#454): the step now divides the refresh rate (75 Hz → 37.5, 100 Hz → 50, 165 Hz → 41.25; 60/120/144/240 Hz unchanged). It used to fall to 30, with uneven pacing.
+- 🖼️ **Textures at 21:9 and above 1080p** (#455): the texture pool reserve is 0 at any render size above 1920×1080 (it was only above 4.2 million pixels). At 2560×1080 textures reach the finest level.
+- Diagnostics (off by default): `SOTC SCREEN FPS` (the lowest on-screen FPS each second), `SOTC_GPU_TIMES`, `SOTC_TICKWATCH`, `SOTC_SYNC_COMPILE_LOG`, `SOTC_PROFILE_TRIGGER_FPS`. Tests without a gain stay off behind their switches (`SOTC_CULL_QUEUE`, `SOTC_RB_GROUP`, `SOTC_RB_PUSH`, `SOTC_RB_SAFEPOINT`, `SOTC_IDLE_FLUSH`).
 ## 0.76.2-opt17 — 2026-11-21
 - **Menos cópia para a placa, menos engasgos longos.** Antes de cada desenho dos shaders de luzes e de partículas, o port
   reenviava tudo o que o jogo tinha escrito em qualquer memória de buffer já usada (cerca de 1,3 GB vigiados). Agora só
@@ -50,6 +103,38 @@
 
 ### English
 - 🛠️ **Intel CPUs: the hero falling through the floor and the crash at the title screen fixed** (since 0.76). When the game is prepared, the function list of the linked modules (read for the BMI1/LZCNT/MOVBE emulation) replaced the game's own (55,790 functions became 731). Without it, SSE4a emulation (every Intel CPU) went in without the stack protection of 3 game functions: broken physics and, with frame generation off, the game closed ~10 s after starting (guest 0xf42ce0). The lists now add up. The game does not need to be prepared again.
+## Linux (não lançado)
+- **Port nativo para Linux** (sem Wine/Proton). **Testado numa placa AMD** (Fedora): o jogo abre e
+  renderiza a abertura. **NVIDIA e Intel ainda precisam de teste.**
+- Loader: imagem abaixo de 2 GiB também no Linux (ponteiros de 31 bits do jogo); guarda do heap
+  BPE com `int3`/passo único via `SIGTRAP`; janela de leitura das threads auxiliares com leituras
+  precisas (a proteção volta pelo estado do rastreador de páginas); SSE4a interpretado no
+  `SIGILL`; pilha alternativa de sinal de 512 KiB por thread (pilhas das fibras sem página de
+  guarda); watchdog de diagnóstico desligado por padrão (`BB_TIMEOUT`).
+- Arquivos do jogo achados sem diferenciar maiúsculas e minúsculas (o jogo pede em minúsculas, o
+  dump tem nomes mistos). DLCs lidas com `opendir`. Leituras limpas dos *walkers* no Linux.
+- Build: `build.sh` com LF (`.gitattributes`), correções de portabilidade (GCC 14), xbyak em todas
+  as plataformas, FFmpeg mínimo em `out/ffmpeg` (`packaging/linux/build_ffmpeg.sh`).
+- `sotc.py` multiplataforma e com `SOTC_DATA_DIR`; `sotc.sh`; AppImage
+  (`packaging/linux/build_appimage.sh`) que pede a pasta do jogo na primeira abertura e acha os
+  módulos de som do shadPS4. Opções: `docs/sotc/LINUX.md`.
+- **Lançador na AppImage:** a AppImage abre o mesmo lançador do Windows (FPS, modo PS4 Pro,
+  upscaler, texturas, controles, saves...), com Python e Tk próprios dentro dela, sem instalar
+  nada. Na primeira abertura ele lê o `sotc.ini` que já existir. `--play` joga com os ajustes
+  salvos sem abrir a janela (opções de inicialização da Steam).
+- **Só no Windows:** o AMD FSR 4.1 (a AMD distribui o upscaler do SDK apenas como DLLs do Windows; a
+  opção não aparece no lançador do Linux), a pré-leitura de páginas nas cópias de textura
+  (`SOTC_COPY_PREFETCH`), a cópia pelo endereço do jogo (`SOTC_COPY_GUEST_VIEW`; no Linux a cópia
+  segue pela segunda visão da memória, como antes) e as prioridades de thread em CPUs com 4 threads
+  ou menos (`SOTC_JOB_PRIORITY`).
+- **Quedas da 0.73 corrigidas também no Linux:** os objetos zerados que o jogo usa (`0x564d24`,
+  `0x144c60`, `0x14934f`, `0x14cce7`) são pulados pelo tratador de sinais do Linux como pelo do
+  Windows (`SOTC_FIX_NULL_OBJECTS=0` desliga).
+- **Lançador sem textos cortados com fontes aumentadas:** uma regra de DPI ou escala do fontconfig
+  (`fonts.conf`) aumentava as fontes do Tk sem mudar o DPI dele, e as caixas de largura fixa
+  cortavam o texto. O lançador mede o tamanho real da fonte e dimensiona as caixas por ele.
+- **Módulos de som opcionais** (0.75): sem `libSceNgs2.sprx`/`libSceUlt.sprx` o mixer embutido toca
+  o som; a AppImage sem o lançador também avisa isso em vez de "sem som".
 
 ## 0.76.1 — 2026-11-17
 - 🌌 **Linhas tracejadas no céu em placas AMD Radeon corrigidas** (#432, #433): um shader do céu trocava valores entre pixels vizinhos de um jeito que o driver da AMD não garante nas arestas dos triângulos, e desenhava uma grade de linhas sobre o céu (tela de título e jogo). Agora usa operações de quad, que todo driver garante. NVIDIA sem mudança. O cache de shaders é refeito na primeira abertura. `SOTC_QUAD_SWIZZLE=0` volta ao antigo.

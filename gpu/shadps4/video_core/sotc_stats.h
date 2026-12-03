@@ -202,6 +202,12 @@ inline std::atomic<uint64_t> readback_bytes_changed{0};
 inline std::atomic<uint64_t> rb_narrow_kib{0}, rb_narrow_kept_bytes{0}, rb_hot_entries{0};
 /// sotc: readbacks with a streaming window (SOTC_RB_STREAM, BufferCache::ReadMemory)
 inline std::atomic<uint64_t> rb_stream_windows{0};
+/// graphics push descriptors / push constants overwritten by a helper pass (shadow scroll, blit, post
+/// process): a reused bind (SOTC_FAST_BIND) must push its descriptors again
+inline std::atomic<uint64_t> push_clobbers{0};
+inline std::atomic<uint64_t> image_refreshes{0}; ///< RefreshImage calls on a dirty image
+/// buffer uploads and dirty-image refreshes made by this thread (SOTC_FAST_BIND_VERIFY)
+inline thread_local uint64_t thread_data_events = 0;
 inline std::atomic<uint64_t> uploads{0};        ///< SynchronizeMemory copies (CPU data to GPU)
 /// DMA sweeps (SynchronizeDmaBuffers): count, resident ranges visited, sweeps that uploaded.
 inline std::atomic<uint64_t> dma_sweeps{0}, dma_sweep_ranges{0}, dma_sweep_uploading{0};
@@ -237,6 +243,16 @@ inline std::atomic<uint64_t> lock_slow_waits_draw{0}, lock_slow_ns_draw{0};
 /// loop around them, which spins while a queue waits).
 inline std::atomic<uint64_t> draw_idle_ns{0};
 inline std::atomic<uint64_t> cp_parse_ns{0};
+/// sotc: part of cp_parse_ns the command processor spends blocked inside a resume (SOTC_FPS=1 only):
+/// waiting for a free ring slot, for the draw thread to drain (WaitBackTail) and for a VO label.
+/// parse minus these = the parser's own work.
+inline std::atomic<uint64_t> draw_cmds_ns{0}; // draw thread: guest-queued commands (ProcessCommands)
+/// sotc: SOTC_FPS=1, CPU time (user + kernel, ms) of the draw thread (slot 0) and of the command
+/// processor (slot 1), and of the whole process (liverpool.cpp). 0 where unsupported.
+void RegisterThread(int slot);
+double ThreadCpuMs(int slot);
+double ProcessCpuMs();
+inline std::atomic<uint64_t> cp_ring_wait_ns{0}, cp_drain_wait_ns{0}, cp_label_wait_ns{0};
 /// sotc: busy time of the recorder thread (vk_recorder.cpp ConsumerLoop: time replaying commands,
 /// not waiting for them), accumulated with SOTC_FPS=1 only; the "threads per frame" line prints it.
 inline std::atomic<uint64_t> recorder_busy_ns{0};
@@ -362,6 +378,85 @@ inline std::atomic<uint64_t> tex_gather_uploads{0}, tex_gather_bytes{0}, tex_gat
 inline std::atomic<uint64_t> vis_tick{0};
 inline std::atomic<uint64_t> vis_direct_binds{0}, vis_honest_labels{0}, vis_fallbacks{0},
     vis_unmap_waits{0};
+/// sotc: SOTC_VIS_DIRECT_ORDER=1 (with SOTC_VIS_DIRECT; v3). v2 made every label wait for all the
+/// GPU work recorded before it while a direct dispatch was in flight (58.8 -> 41.8 FPS); v1 let
+/// later labels out before the GPU finished the dispatch (the game reused the memory: heap crash at
+/// the ending). Now a label after a direct dispatch waits only for that dispatch's tick, and a label
+/// while earlier ones are still held waits behind them (no GPU wait), so no label after a direct
+/// dispatch is seen before the dispatch finished and labels never overtake each other.
+inline const bool kVisDirectOrder = [] {
+    const char* v = std::getenv("SOTC_VIS_DIRECT_ORDER");
+    return v && v[0] == '1';
+}();
+/// sotc: SOTC_INDIRECT_MERGE_STATS=1 (test #48 of docs/sotc/MEMORIA-TESTES.md): of the indirect
+/// draws with GPU-written arguments, how many could join the previous one in a single
+/// vkCmdDraw*Indirect (same pipeline, same bindings and user data, same rendering state, arguments
+/// right after the previous ones in the same buffer); the others by the first reason they could not.
+inline const bool kIndirectMergeStats = [] {
+    const char* v = std::getenv("SOTC_INDIRECT_MERGE_STATS");
+    return v && v[0] == '1';
+}();
+/// sotc: SOTC_UPLOAD_PREPASS=1 (test #49): uploads of never-used images whose source is already on
+/// the host go to the upload command buffer (before the primary one): no render pass break mid-frame.
+inline const bool kUploadPrepass = [] {
+    const char* v = std::getenv("SOTC_UPLOAD_PREPASS");
+    return v && v[0] == '1';
+}();
+inline std::atomic<uint64_t> prepass_uploads{0}, prepass_bytes{0}, prepass_used{0},
+    prepass_source{0};
+/// sotc: SOTC_BUF_HOIST_STATS=1 (test #50): CPU buffer uploads (staging -> arena) by whether their
+/// range was already bound or GPU-written in the command buffer being built ("used": the upload
+/// cannot move to the start of the submission) or not ("free"); counts, bytes, and bytes of uploads
+/// made while binding the 0x79704cba dispatch.
+inline const bool kBufHoistStats = [] {
+    const char* v = std::getenv("SOTC_BUF_HOIST_STATS");
+    return v && v[0] == '1';
+}();
+inline std::atomic<uint64_t> hoist_free_n{0}, hoist_used_n{0}, hoist_free_bytes{0},
+    hoist_used_bytes{0}, hoist_free_79{0}, hoist_used_79{0};
+/// sotc: the full guard of docs/sotc/PLANO-FILA-COPIA.md step 1 (with SOTC_BUF_HOIST_STATS): the
+/// newest scheduler tick that touched each 64 KiB page (binds, texture sources, GPU writes), in a
+/// direct-mapped table (a collision keeps the newer tick: conservative), and the newest tick that
+/// bound a DMA shader (which may read any memory). Draw thread only; diagnostics.
+struct GuardSlot {
+    uint64_t page;
+    uint64_t tick;
+};
+inline constexpr uint64_t kGuardSlots = uint64_t{1} << 20;
+inline GuardSlot* GuardTable() {
+    static GuardSlot* table = new GuardSlot[kGuardSlots]();
+    return table;
+}
+inline void GuardNote(uint64_t addr, uint64_t size, uint64_t tick) {
+    if (!size) {
+        return;
+    }
+    GuardSlot* t = GuardTable();
+    for (uint64_t p = addr >> 16, last = (addr + size - 1) >> 16; p <= last; ++p) {
+        GuardSlot& s = t[p & (kGuardSlots - 1)];
+        s.page = p;
+        s.tick = std::max(s.tick, tick);
+    }
+}
+inline uint64_t GuardTick(uint64_t addr, uint64_t size) {
+    if (!size) {
+        return 0;
+    }
+    const GuardSlot* t = GuardTable();
+    uint64_t newest = 0;
+    for (uint64_t p = addr >> 16, last = (addr + size - 1) >> 16; p <= last; ++p) {
+        newest = std::max(newest, t[p & (kGuardSlots - 1)].tick);
+    }
+    return newest;
+}
+inline uint64_t guard_dma_tick = 0;
+inline std::atomic<uint64_t> guard_pass_bytes{0}, guard_dma_bytes{0}, guard_current_bytes{0},
+    guard_inflight_bytes{0};
+inline std::atomic<uint64_t> imerge_total{0}, imerge_ok{0}, imerge_pipeline{0}, imerge_bind{0},
+    imerge_state{0}, imerge_args{0}, imerge_count{0}, imerge_longest{0};
+inline std::atomic<uint64_t> vis_held_labels{0};   ///< labels held while their order needed it
+inline std::atomic<uint64_t> vis_held_flushes{0};  ///< submissions forced for the dispatch's tick
+inline std::atomic<int64_t> vis_labels_pending{0}; ///< held labels not written yet
 
 /// sotc: SOTC_SLOW_OPS=1 (with SOTC_DRAW_SPLIT): the draw thread's operations of each frame summed
 /// by shader (kind and first stage's hash; Liverpool::BackLoop), and for each frame over 40 ms the
@@ -523,6 +618,8 @@ inline std::atomic<uint64_t> fmt_sync_calls{0}, fmt_sync_meta{0}, fmt_sync_image
 /// sotc: BbToggle::PipelineKeyMemo: draws that returned the previous pipeline without building
 /// the key again, and draws that had to build it.
 inline std::atomic<uint64_t> pipe_key_memo_hits{0}, pipe_key_memo_misses{0};
+/// sotc: hits of the pipeline key memo that the old rule (any dirty register chunk) would have missed.
+inline std::atomic<uint64_t> pipe_key_memo_fine_hits{0};
 /// sotc: draws whose freshly built graphics key equaled the previous one (SOTC_PIPE_MEMO), the
 /// upper bound of what a register-content memo could skip.
 inline std::atomic<uint64_t> pipe_same_key_hits{0}, pipe_same_key_misses{0};

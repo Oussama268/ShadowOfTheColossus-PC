@@ -301,12 +301,19 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool 
         const char* v = std::getenv("SOTC_DMA_OVERLAP");
         return !v || v[0] != '0';
     }();
+    // sotc: a reused descriptor bind (SOTC_FAST_BIND) skips BindTextures, so it would not refresh
+    // an image marked here: the epoch moves after the marks when any image was marked.
+    bool marked = false;
     if (any_overlap && dma_overlap) {
         ForEachImageInRegion(address, max_size, [&](ImageId, Image& image) {
             if (image.Overlaps(address, max_size)) {
                 image.flags |= ImageFlagBits::GpuDirty;
+                marked = true;
             }
         });
+        if (marked) {
+            SotcStats::mem_epoch.fetch_add(1, std::memory_order_release);
+        }
         return;
     }
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
@@ -320,7 +327,11 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool 
         }
         // Ensure image is reuploaded when accessed again.
         image.flags |= ImageFlagBits::GpuDirty;
+        marked = true;
     });
+    if (marked) {
+        SotcStats::mem_epoch.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
@@ -691,8 +702,26 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             }
         }
 
+        // sotc: a GPU-written mip chain whose small mips run into the next image is not a chance
+        // overlap: the game sizes its allocations for fewer mips than some of its T#s describe
+        // (the light/ambient pass 0x79704cba writes a ping-pong pair of 8192x128 B10G11R11 images
+        // 0x550000 apart, 4 mips' worth, through T#s of 4 to 7 mips, 0x557000). Freeing the lower
+        // image whenever the upper one was bound recreated it and lost its contents every second
+        // frame, in the boots where IsSafeToDelete (scheduler ticks, so timing) allowed it. Keep
+        // it when the overlap starts past its mip 0.
+        // SOTC_TAIL_OVERLAP_KEEP=0: free it, as before.
+        static const bool tail_keep = [] {
+            const char* v = std::getenv("SOTC_TAIL_OVERLAP_KEEP");
+            return !v || v[0] != '0';
+        }();
+        const bool tail_overlap =
+            tail_keep && cache_image.info.resources.levels > 1 &&
+            True(cache_image.flags & ImageFlagBits::GpuModified) &&
+            image_info.guest_address >=
+                cache_image.info.guest_address + cache_image.info.mips_layout[1].offset;
+
         // Image isn't a subresource but a chance overlap.
-        if (safe_to_delete) {
+        if (safe_to_delete && !tail_overlap) {
             StashOrFreeImage(cache_image_id);
         }
 
@@ -1132,6 +1161,8 @@ void TextureCache::RefreshImage(Image& image) {
     }
     const SotcStats::FrameTimer frame_timer{SotcStats::FrameUpload};
     const SotcStats::SplitTimer refresh_split{SotcStats::SplitTexRefresh};
+    SotcStats::image_refreshes.fetch_add(1, std::memory_order_relaxed);
+    ++SotcStats::thread_data_events;
     // sotc: RefreshImage always runs under `mutex` (UpdateImage, FindImage -> ExpandImage) and can
     // reach EnsureResident through ObtainBufferForImage; see TryEmergencyCollect.
     ++refresh_depth;
@@ -1385,6 +1416,10 @@ void TextureCache::RefreshImage(Image& image) {
 
     {
         const SotcStats::SplitTimer record_split{SotcStats::SplitTexRecord};
+        // sotc: SOTC_UPLOAD_PREPASS: the bytes are on the host only if they came straight from
+        // ObtainBufferForImage (staging or the game's memory) and no GPU detile pass ran on them.
+        runtime.upload_source_host_ready =
+            !from_guest && buffer == in_buffer && buffer_cache.last_image_source_host_ready;
         runtime.UploadImage(&image, buffer, image_copies);
     }
     // sotc: the MaybeCpuDirty check compares against image.hash, which only that branch used to
