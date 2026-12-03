@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.79-opt18 — 2026-12-03
+- **Tudo da v0.77, v0.78 e v0.79 do repositório principal**: sem engasgo longo depois de carregar um save em SSD,
+  sombras suaves em AMD (#461), DrawReplay e a revisão do FAST_BIND de Lukto02 (thread de desenho mais leve), threads
+  da GPU em núcleos próprios em CPUs com SMT (#464), Intel Arc A-series sem modelos pretos (#491), menu F1 com o
+  RecompLauncher (#507) e pacote menor.
+- **Placas de 4 GB (#171): a memória dos buffers cabe melhor no orçamento.** A memória de buffers era reservada em
+  blocos de 64 MB, e um bloco só volta ao driver quando fica vazio; numa placa de 4 GB os blocos ficavam com cerca de
+  430 MB de buracos. Nessas placas os blocos agora são de 16 MB, os dados novos vão para o bloco mais cheio, a remoção
+  esvazia blocos inteiros e o limite volta a um terço do orçamento. No teste com o orçamento de uma RX 570 4 GB, o
+  tempo acima do orçamento cai de 27 para 9 a 15 de 58 medições; ainda não chega a zero. Placas com mais memória não
+  mudam. `SOTC_ARENA_CHUNK_MB`, `SOTC_ARENA_PACK=0`, `SOTC_ARENA_EVICT_CHUNKS=0` e `SOTC_ARENA_EVICT_SMALL=0` voltam ao
+  comportamento antigo; `SOTC_ARENA_DIAG=1` mostra no log o que segura cada bloco.
+- Desempenho (RTX 3060 Laptop, contra a 0.76.2-opt17, ordem alternada): percurso 55,8 e 56,9 contra 52,7 e 55,1 FPS
+  (+5%), quadros acima de 25 ms de 551–999 para 332–370; colosso 3 46,5 e 49,4 contra 42,7 e 44,0 FPS (+10%); colosso 13
+  43,1 e 43,2 contra 42,2 e 42,5 FPS (+2%). Perfil de PGO refeito: Santuário parado +7% contra o mesmo código sem PGO.
+- O cache de shaders é refeito nesta atualização (uma vez).
+
+### English
+- **Everything from the main repository's v0.77, v0.78 and v0.79**: no long hitch after loading a save on SSDs, soft
+  shadows on AMD (#461), Lukto02's DrawReplay and FAST_BIND review (lighter draw thread), GPU threads on their own cores
+  on SMT CPUs (#464), Intel Arc A-series without black models (#491), the F1 menu with RecompLauncher (#507) and a
+  smaller package.
+- **4 GB cards (#171): buffer memory fits the budget better.** Buffer memory was reserved in 64 MB blocks, and a block
+  goes back to the driver only when empty; on a 4 GB card the blocks held about 430 MB of holes. On those cards the
+  blocks are now 16 MB, new data goes to the fullest block, eviction empties whole blocks and the limit is a third of the
+  budget again. With an RX 570 4 GB's budget, the time over budget drops from 27 to 9-15 of 58 reports; it is not zero
+  yet. Cards with more memory are unchanged. `SOTC_ARENA_CHUNK_MB`, `SOTC_ARENA_PACK=0`, `SOTC_ARENA_EVICT_CHUNKS=0` and
+  `SOTC_ARENA_EVICT_SMALL=0` restore the old behaviour; `SOTC_ARENA_DIAG=1` logs what keeps each block.
+- Performance (RTX 3060 Laptop, against 0.76.2-opt17, alternated order): ride 55.8 and 56.9 vs 52.7 and 55.1 FPS (+5%),
+  frames over 25 ms from 551-999 down to 332-370; colossus 3 46.5 and 49.4 vs 42.7 and 44.0 FPS (+10%); colossus 13 43.1
+  and 43.2 vs 42.2 and 42.5 FPS (+2%). PGO profile retrained: idle Shrine +7% against the same code without PGO.
+- The shader cache is rebuilt by this update (once).
+
 ## 0.79 — 2026-11-30
 - 🖼️ **Intel Arc A-series (A380/A580/A750/A770): modelos 3D pretos corrigidos** (#491): essas placas não têm o recurso de interpolação que o jogo usa (fragment shader barycentrics), como as GTX 10xx. A emulação por geometry shader, que só ligava no driver da NVIDIA, agora liga também no driver da Intel no Windows e no Mesa (ANV) no Linux, só quando o driver não tem o recurso. NVIDIA, AMD e Arc B-series sem mudança. `SOTC_BARYCENTRIC_GS=0` desliga, `=1` força em outro driver.
 - ⚙️ **Menu F1 salva as opções quando o jogo abre pelo RecompLauncher** (#507): aberto direto (`--play`) antes de o lançador do port ter sido aberto alguma vez, o arquivo de configurações ainda não existia e o menu F1 descartava as mudanças sem avisar. Agora o arquivo é criado ao abrir o jogo, e o F1 cria um se ainda faltar.
