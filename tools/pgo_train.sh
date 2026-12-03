@@ -25,9 +25,11 @@ restore() { [[ -f out/bb-probe.exe.pgo-backup ]] && mv -f out/bb-probe.exe.pgo-b
 trap restore EXIT
 cp out/gpu-pgogen/bb-probe.exe out/bb-probe.exe
 # Training: the instrumented exe writes (and merges) its profile every 30 s.
-BENCH_SECONDS=330 bash tools/sotc_bench_attract.sh || true
+# "$BASH", not bash: after msys2-env.sh, bash is MSYS2's, which started from Git for Windows' bash
+# gets almost none of the environment (SOTC_GAME_DIR, PY): the benchmarks then ran without the game.
+BENCH_SECONDS=330 "$BASH" tools/sotc_bench_attract.sh || true
 if [[ -d out/save-template/CUSA08809 || -d out/save-template/CUSA08034 ]]; then
-    BENCH_MEASURE=60 bash tools/sotc_bench_shrine.sh --timeout 400 || true
+    BENCH_MEASURE=60 "$BASH" tools/sotc_bench_shrine.sh --timeout 400 || true
 fi
 # World streaming: the ride benchmark's draw thread is where the open-world stutter is. It runs from
 # a port folder, PGO_RIDE_INSTALL (SotC-PC with launcher/ and user/), whose exe is swapped meanwhile.
@@ -44,4 +46,4 @@ restore
 echo "Profile: $PWD/pgo/bbgpu.profdata"
 # Ninja does not track the profile file: recompile everything with the new one.
 [[ -d out/gpu ]] && ninja -C out/gpu -t clean >/dev/null
-bash build.sh
+"$BASH" build.sh
