@@ -168,7 +168,7 @@ static ABI __attribute__((noreturn)) void stack_fail(void) {
     exit(22);
 }
 /* sotc: a write of a page or more tells the GPU page tracker first (bbgpu_invalidate_write,
- * SOTC_PREINVALIDATE=0 turns it off there): the destination's tracked pages are unprotected in
+ * SOTC_PREINVALIDATE=1 turns it on there; off by default): the destination's tracked pages are unprotected in
  * one pass instead of one write fault each. Smaller writes fault at most twice anyway. */
 static ABI void *guest_memset(void *dst, int value, size_t size) {
     atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
