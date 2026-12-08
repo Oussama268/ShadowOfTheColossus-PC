@@ -101,7 +101,12 @@ public:
 
     /// Invalidates any buffer in the logical page range.
     void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false,
-                          bool guest_fault = false, u64 write_ahead = 0);
+                          bool guest_fault = false, u64 write_ahead = 0,
+                          bool backward = false);
+
+    /// sotc: marks clean pages in [device_addr, device_addr + size) CPU-modified before bulk
+    /// writes, without touching GPU-modified pages.
+    bool MarkCleanRangeAsCpuModified(VAddr device_addr, u64 size);
 
     /// sotc: forgets that the GPU wrote this range, without downloading it (unmap test).
     void DropGpuModified(VAddr device_addr, u64 size);

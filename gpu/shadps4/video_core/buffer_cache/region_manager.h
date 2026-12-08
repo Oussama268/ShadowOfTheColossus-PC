@@ -383,6 +383,87 @@ public:
         return clean * BYTES_PER_PAGE;
     }
 
+    /// sotc: counts consecutive clean pages immediately below page-aligned `end_offset` within
+    /// this region (up to `max_bytes`). Caller holds region mutex.
+    u64 CountCleanRunBackwardLocked(u64 end_offset, u64 max_bytes) noexcept {
+        if (end_offset == 0 || max_bytes == 0) {
+            return 0;
+        }
+        const u64 clamped_end = std::min<u64>(end_offset, HIGHER_PAGE_SIZE);
+        const u64 max_pages =
+            std::min<u64>((max_bytes + BYTES_PER_PAGE - 1) / BYTES_PER_PAGE,
+                          clamped_end / BYTES_PER_PAGE);
+        if (max_pages == 0) {
+            return 0;
+        }
+        u64 page = (clamped_end / BYTES_PER_PAGE) - 1;
+        u64 word_idx = page / PAGES_PER_WORD;
+        u64 top_bit = page % PAGES_PER_WORD;
+        u64 clean = 0;
+        while (clean < max_pages) {
+            const u64 shift = (PAGES_PER_WORD - 1) - top_bit;
+            const u64 dirty = (cpu[word_idx] | gpu[word_idx]) << shift;
+            const u64 avail = top_bit + 1;
+            const u64 run = std::min<u64>(
+                max_pages - clean,
+                dirty ? static_cast<u64>(std::countl_zero(dirty)) : avail);
+            clean += run;
+            if (run < avail || word_idx == 0) {
+                break;
+            }
+            --word_idx;
+            top_bit = PAGES_PER_WORD - 1;
+        }
+        return clean * BYTES_PER_PAGE;
+    }
+
+    /// sotc: marks every clean (neither CPU nor GPU modified) page in [offset, offset + size)
+    /// as CPU-modified in one lock/mprotect pass, leaving GPU-modified pages protected so any
+    /// write to GPU results still triggers a readback. Returns true if any page changed.
+    /// A CPU bit of 0 always has its write watcher (regions start all CPU-modified), so the
+    /// Untrack below is balanced. Nothing to mark is answered from an unlocked look at the bits,
+    /// as ForEachModifiedRange does: this runs before every large guest memset/memcpy/memmove.
+    /// From ludoviciphilip's fork (commit 2e8d8b19).
+    bool MarkCleanRangeAsCpuModified(u64 offset, u64 size) noexcept {
+        if (size == 0) {
+            return false;
+        }
+        const auto bounds = GetBounds(offset, size);
+        bool any_clean = false;
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            const u64 dirty = __atomic_load_n(&cpu[index], __ATOMIC_ACQUIRE) |
+                              __atomic_load_n(&gpu[index], __ATOMIC_ACQUIRE);
+            any_clean |= (mask & ~dirty) != 0;
+        });
+        if (!any_clean) {
+            return false;
+        }
+        RegionBits write_prot{};
+        RegionBits read_prot{};
+        Bounds watcher_bounds{};
+        mutex.lock();
+        u64 raised = 0;
+        IterateWords(bounds, [&](u64 index, u64 mask) {
+            const u64 clean = mask & ~(cpu[index] | gpu[index]);
+            cpu[index] |= clean;
+            write_prot[index] = clean;
+            if (clean) {
+                raised |= 1ULL << index;
+            }
+        });
+        if (raised != 0) {
+            sweep_words.fetch_or(raised, std::memory_order_release);
+            BumpCpuGen(raised);
+            if (GetWatcherBounds<StateOp::Set, StateOp::None>(bounds, write_prot, read_prot,
+                                                              watcher_bounds)) {
+                tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot,
+                                                     read_prot, PageOp::Untrack, PageOp::None);
+            }
+        }
+        mutex.unlock();
+        return raised != 0;
+    }
+
     void Lock(const Bounds& bounds) noexcept {
         mutex.lock();
     }

@@ -6688,13 +6688,14 @@ u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
     return value;
 }
 
-bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, bool with_write_ahead) {
+bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, bool with_write_ahead,
+                                  bool backward) {
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
     const u64 write_ahead = with_write_ahead ? VideoCore::BufferCache::WriteAheadBytes() : 0;
-    buffer_cache.InvalidateMemory(addr, size, assume_locks, false, write_ahead);
+    buffer_cache.InvalidateMemory(addr, size, assume_locks, false, write_ahead, backward);
     texture_cache.InvalidateMemory(addr, size);
     return true;
 }
@@ -6702,7 +6703,8 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, bool 
 // sotc: a guest (not command processor) write fault. With the repeat-fault grace on, the texture
 // cache goes first so the page becomes writable last, after any wait on the texture mutex (the GPU
 // thread then has less time to protect it again before the guest retries its write).
-bool Rasterizer::InvalidateMemoryOnGuestFault(VAddr addr, u64 size, bool with_write_ahead) {
+bool Rasterizer::InvalidateMemoryOnGuestFault(VAddr addr, u64 size, bool with_write_ahead,
+                                              bool backward) {
     if (SotcOps::kOn) [[unlikely]] { // sotc: SOTC_OP_STATS=1
         SotcOps::NoteCpuAccess(true, addr, size);
     }
@@ -6712,12 +6714,22 @@ bool Rasterizer::InvalidateMemoryOnGuestFault(VAddr addr, u64 size, bool with_wr
     const u64 write_ahead = with_write_ahead ? VideoCore::BufferCache::WriteAheadBytes() : 0;
     if (VideoCore::FaultGrace::Pages() != 0) {
         texture_cache.InvalidateMemory(addr, size);
-        buffer_cache.InvalidateMemory(addr, size, false, true, write_ahead);
+        buffer_cache.InvalidateMemory(addr, size, false, true, write_ahead, backward);
     } else {
-        buffer_cache.InvalidateMemory(addr, size, false, false, write_ahead);
+        buffer_cache.InvalidateMemory(addr, size, false, false, write_ahead, backward);
         texture_cache.InvalidateMemory(addr, size);
     }
     return true;
+}
+
+// sotc: see bbgpu_invalidate_write (SOTC_PREINVALIDATE). Images first, as a guest write fault
+// does with the repeat-fault grace: their pages keep a write watcher until they are untracked.
+void Rasterizer::PreInvalidateBulkWrite(VAddr addr, u64 size) {
+    if (!IsMapped(addr, size)) {
+        return;
+    }
+    texture_cache.InvalidateMemory(addr, size);
+    buffer_cache.MarkCleanRangeAsCpuModified(addr, size);
 }
 
 bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {

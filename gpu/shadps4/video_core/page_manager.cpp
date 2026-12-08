@@ -1058,10 +1058,30 @@ struct SignalImpl : public PageManager::Impl {
             // sotc: SOTC_FUSE_WRITE_AHEAD (BufferCache::FuseWriteAheadEnabled): the invalidation
             // marks the write-ahead pages itself.
             const bool fuse_ahead = VideoCore::BufferCache::FuseWriteAheadEnabled();
+            // sotc: a guest thread whose write fault lies below its previous one, within one
+            // write-ahead of it, is copying downwards (an overlapping memmove, a stack-like
+            // fill): the clean pages below the fault are marked instead of those above, which
+            // such a copy never reaches (one fault per page otherwise). Needs the fused path.
+            // From ludoviciphilip's fork (commit 2e8d8b19). SOTC_BACKWARD_WRITE_AHEAD=0: forward
+            // only.
+            static const bool backward_enabled = [] {
+                const char* v = std::getenv("SOTC_BACKWARD_WRITE_AHEAD");
+                return !v || v[0] != '0';
+            }();
+            static thread_local VAddr last_write_fault_page = 0;
+            const VAddr fault_page = PageManager::GetPageAddr(addr);
+            const u64 ahead = VideoCore::BufferCache::WriteAheadBytes();
+            const bool backward = backward_enabled && fuse_ahead && !is_gpu_thread &&
+                                  fault_page < last_write_fault_page &&
+                                  (last_write_fault_page - fault_page) <=
+                                      PageManager::PM_PAGE_SIZE + ahead;
+            if (!is_gpu_thread) {
+                last_write_fault_page = fault_page;
+            }
             const bool handled = is_gpu_thread
                                      ? rasterizer->InvalidateMemory(addr, size, true, fuse_ahead)
-                                     : rasterizer->InvalidateMemoryOnGuestFault(addr, size,
-                                                                              fuse_ahead);
+                                     : rasterizer->InvalidateMemoryOnGuestFault(
+                                           addr, size, fuse_ahead, backward);
             if (!handled) {
                 return false;
             }

@@ -164,7 +164,7 @@ void BufferCache::TickFrame() {
 }
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks,
-                                   bool guest_fault, u64 write_ahead) {
+                                   bool guest_fault, u64 write_ahead, bool backward) {
     if (SotcStats::kCmdStats) SotcStats::inv_buffer.fetch_add(size, std::memory_order_relaxed);
     Core::MemoryManager::NoteHostWrite(device_addr, size, 9,
                                        reinterpret_cast<u64>(__builtin_return_address(0)));
@@ -173,8 +173,12 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         [this, device_addr, size, assume_locks] {
             ReadMemory(device_addr, size, true, assume_locks);
         },
-        guest_fault, write_ahead);
+        guest_fault, write_ahead, backward);
     SotcStats::mem_epoch.fetch_add(1, std::memory_order_release); // after the marks (reused binds)
+}
+
+bool BufferCache::MarkCleanRangeAsCpuModified(VAddr device_addr, u64 size) {
+    return memory_tracker->MarkCleanRangeAsCpuModified(device_addr, size);
 }
 
 void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
