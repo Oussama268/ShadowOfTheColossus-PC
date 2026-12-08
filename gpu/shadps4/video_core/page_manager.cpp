@@ -1055,13 +1055,19 @@ struct SignalImpl : public PageManager::Impl {
             }
             NoteReadFault(context, addr, is_gpu_thread, true);
             SotcStats::fault_rip = reinterpret_cast<u64>(Common::GetRip(context));
+            // sotc: SOTC_FUSE_WRITE_AHEAD (BufferCache::FuseWriteAheadEnabled): the invalidation
+            // marks the write-ahead pages itself.
+            const bool fuse_ahead = VideoCore::BufferCache::FuseWriteAheadEnabled();
             const bool handled = is_gpu_thread
-                                     ? rasterizer->InvalidateMemory(addr, size, true)
-                                     : rasterizer->InvalidateMemoryOnGuestFault(addr, size);
+                                     ? rasterizer->InvalidateMemory(addr, size, true, fuse_ahead)
+                                     : rasterizer->InvalidateMemoryOnGuestFault(addr, size,
+                                                                              fuse_ahead);
             if (!handled) {
                 return false;
             }
-            rasterizer->MarkWriteAhead(addr);
+            if (!fuse_ahead) {
+                rasterizer->MarkWriteAhead(addr);
+            }
             RepairStuckWriteFault(context, addr);
             return true;
         } else {

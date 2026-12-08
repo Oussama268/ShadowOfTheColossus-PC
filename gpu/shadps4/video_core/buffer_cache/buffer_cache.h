@@ -101,7 +101,7 @@ public:
 
     /// Invalidates any buffer in the logical page range.
     void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false,
-                          bool guest_fault = false);
+                          bool guest_fault = false, u64 write_ahead = 0);
 
     /// sotc: forgets that the GPU wrote this range, without downloading it (unmap test).
     void DropGpuModified(VAddr device_addr, u64 size);
@@ -135,6 +135,13 @@ public:
     /// sotc: a guest write fault at addr: unprotect the following pages too (MemoryTracker::
     /// MarkAheadAsCpuModified). SOTC_WRITE_AHEAD_PAGES (default 15, 0 = off).
     void MarkWriteAhead(VAddr addr);
+    /// sotc: SOTC_WRITE_AHEAD_PAGES in bytes.
+    static u64 WriteAheadBytes();
+    /// sotc: the write fault's own page and its write-ahead are marked under one hold of the
+    /// region lock and unprotected by one host call (InvalidateMemory's write_ahead), instead of
+    /// MarkWriteAhead after the fault was handled: two lock rounds and two protect calls per
+    /// fault. From ludoviciphilip's fork (commit 9cfcdf25). SOTC_FUSE_WRITE_AHEAD=0: as before.
+    static bool FuseWriteAheadEnabled();
 
     /// sotc: writes `data` to guest memory from the CPU as a GPU write would, when no other
     /// GPU-written bytes share its pages: the range stops being GPU-modified, so reading it

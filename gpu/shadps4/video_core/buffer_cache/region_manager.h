@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "common/adaptive_mutex.h"
+#include "common/alignment.h"
 #include "common/types.h"
 #include "core/emulator_settings.h"
 #include "video_core/buffer_cache/region_definitions.h"
@@ -351,6 +352,35 @@ public:
             pages += std::popcount(__atomic_load_n(&gpu[index], __ATOMIC_RELAXED) & mask);
         });
         return pages;
+    }
+
+    /// sotc: counts consecutive pages starting at page-aligned `offset` within this region that
+    /// have neither CPU nor GPU bits set (up to `max_bytes`). Caller holds region mutex.
+    u64 CountCleanRunLocked(u64 offset, u64 max_bytes) noexcept {
+        if (offset >= HIGHER_PAGE_SIZE || max_bytes == 0) {
+            return 0;
+        }
+        const u64 max_pages =
+            std::min<u64>((max_bytes + BYTES_PER_PAGE - 1) / BYTES_PER_PAGE,
+                          (HIGHER_PAGE_SIZE - offset) / BYTES_PER_PAGE);
+        u64 page = offset / BYTES_PER_PAGE;
+        u64 word_idx = page / PAGES_PER_WORD;
+        u64 bit = page % PAGES_PER_WORD;
+        u64 clean = 0;
+        while (clean < max_pages && word_idx < NUM_REGION_WORDS) {
+            const u64 dirty = (cpu[word_idx] | gpu[word_idx]) >> bit;
+            const u64 avail = PAGES_PER_WORD - bit;
+            const u64 run = std::min<u64>(
+                max_pages - clean,
+                dirty ? static_cast<u64>(std::countr_zero(dirty)) : avail);
+            clean += run;
+            if (run < avail) {
+                break;
+            }
+            ++word_idx;
+            bit = 0;
+        }
+        return clean * BYTES_PER_PAGE;
     }
 
     void Lock(const Bounds& bounds) noexcept {

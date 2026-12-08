@@ -164,7 +164,7 @@ void BufferCache::TickFrame() {
 }
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks,
-                                   bool guest_fault) {
+                                   bool guest_fault, u64 write_ahead) {
     if (SotcStats::kCmdStats) SotcStats::inv_buffer.fetch_add(size, std::memory_order_relaxed);
     Core::MemoryManager::NoteHostWrite(device_addr, size, 9,
                                        reinterpret_cast<u64>(__builtin_return_address(0)));
@@ -173,7 +173,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         [this, device_addr, size, assume_locks] {
             ReadMemory(device_addr, size, true, assume_locks);
         },
-        guest_fault);
+        guest_fault, write_ahead);
     SotcStats::mem_epoch.fetch_add(1, std::memory_order_release); // after the marks (reused binds)
 }
 
@@ -190,11 +190,24 @@ void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
     });
 }
 
-void BufferCache::MarkWriteAhead(VAddr addr) {
+u64 BufferCache::WriteAheadBytes() {
     static const u64 ahead = [] {
         const char* v = std::getenv("SOTC_WRITE_AHEAD_PAGES");
         return (v ? std::strtoull(v, nullptr, 10) : 15ULL) * 4_KB;
     }();
+    return ahead;
+}
+
+bool BufferCache::FuseWriteAheadEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SOTC_FUSE_WRITE_AHEAD");
+        return !v || v[0] != '0';
+    }();
+    return enabled;
+}
+
+void BufferCache::MarkWriteAhead(VAddr addr) {
+    const u64 ahead = WriteAheadBytes();
     if (ahead == 0) {
         return;
     }
