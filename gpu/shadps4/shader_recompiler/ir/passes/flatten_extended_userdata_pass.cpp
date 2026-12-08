@@ -122,14 +122,34 @@ void SetSrtReadProtectedPages(u64 address, u64 size, bool read_protected) {
     if (!context.clean_pages || size == 0 || address >= SrtCleanPageLimit) {
         return;
     }
+    // sotc: a 64-page word at a time, and no locked write when the bits already are what is
+    // asked (one atomic per page before; every host protect comes here). The caller,
+    // SignalImpl::Protect, holds the page locks of the range, so no other call of this function
+    // changes these bits between the load and the write; MarkSrtCleanPages can set one in
+    // between, as it could right after the old write (a stale bit only costs a clean load).
+    // From ludoviciphilip's fork (commit 9cfcdf25).
+    const u64 first = address >> 12;
     const u64 last = std::min<u64>((address + size - 1) >> 12, (SrtCleanPageLimit >> 12) - 1);
-    for (u64 page = address >> 12; page <= last; ++page) {
-        u64* word = &context.clean_pages[page >> 6];
-        const u64 bit = 1ULL << (page & 63);
+    const u64 first_word = first >> 6;
+    const u64 last_word = last >> 6;
+    for (u64 w = first_word; w <= last_word; ++w) {
+        u64 mask = ~0ULL;
+        if (w == first_word) {
+            mask &= ~0ULL << (first & 63);
+        }
+        if (w == last_word) {
+            mask &= ~0ULL >> (63 - (last & 63));
+        }
+        u64* word = &context.clean_pages[w];
+        const u64 cur = __atomic_load_n(word, __ATOMIC_RELAXED);
         if (read_protected) {
-            __atomic_fetch_or(word, bit, __ATOMIC_RELAXED);
+            if ((cur & mask) != mask) {
+                __atomic_fetch_or(word, mask, __ATOMIC_RELAXED);
+            }
         } else {
-            __atomic_fetch_and(word, ~bit, __ATOMIC_RELAXED);
+            if ((cur & mask) != 0) {
+                __atomic_fetch_and(word, ~mask, __ATOMIC_RELAXED);
+            }
         }
     }
 }

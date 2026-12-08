@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_dlssg.h"
 #include "video_core/renderer_vulkan/vk_framegen.h"
 #include "video_core/renderer_vulkan/vk_fsrfg.h"
+#include "video_core/sotc_crumbs.h"
 #include "video_core/sotc_fps_cap.h"
 #include "video_core/sotc_stats.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -52,6 +53,55 @@
 #include <vk_mem_alloc.h>
 
 namespace Vulkan {
+
+// sotc: what each present showed while a temporal upscaler is on, printed every 5 s: a new
+// upscaled picture, the last one repeated (the same buffer flipped again), the splash/menu path,
+// or no upscaled picture at all (the game's own frame through FSR 1, without the vignette that
+// was taken out of the tonemap). Printed only when frames without a picture come among upscaled
+// ones: the double vignette flicker after slow first starts was exactly that (half and half,
+// the composite into one of the two video out buffers not captured; TextureCache::RegisterImage).
+// sotc: "among" means interleaved, not merely in the same 5 s: every normal change between
+// gameplay and a loading screen or a menu without a composite has both kinds in one window (a
+// line per transition, none of them the symptom). `switches` counts the changes between "a full
+// upscaled picture" and "no picture" (menu path frames neither count nor reset it): one for a
+// transition, two for a menu round trip, dozens for the flicker. At least MinSwitches in the
+// window, and at most MaxLines lines in a session.
+namespace PresentDiag {
+std::atomic<uint32_t> scene{0}, repeat{0}, low{0}, same_buffer{0}, none{0}, switches{0};
+constexpr uint32_t MinSwitches = 4;
+constexpr uint32_t MaxLines = 20;
+/// Called for each counted present that has a full upscaled picture or none (present thread).
+void NotePicture(bool has_picture) {
+    static bool last_had = true;
+    if (has_picture != std::exchange(last_had, has_picture)) {
+        ++switches;
+    }
+}
+void Report() {
+    static int64_t last_ms = 0;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (now - last_ms < 5000) {
+        return;
+    }
+    const bool first = last_ms == 0;
+    last_ms = now;
+    const uint32_t s = scene.exchange(0), r = repeat.exchange(0), l = low.exchange(0),
+              b = same_buffer.exchange(0), n = none.exchange(0), sw = switches.exchange(0);
+    // Only the symptom: frames without a picture interleaved with upscaled ones in the same 5 s
+    // (a menu or loading screen has none upscaled; a normal session has none without; a
+    // transition between the two switches once).
+    static uint32_t lines = 0;
+    if (!first && s && b + n && sw >= MinSwitches && lines < MaxLines) {
+        ++lines;
+        std::fprintf(stderr,
+                     "SOTC PRESENT 5 s: upscaled %u, repeated %u, menu path %u, "
+                     "same buffer without a picture %u, no picture %u, switches %u%s\n",
+                     s, r, l, b, n, sw, lines == MaxLines ? " (last line of this session)" : "");
+    }
+}
+} // namespace PresentDiag
 
 // sotc: serializes vkQueuePresentKHR (both present sites) on the dedicated present queue; with a
 // shared queue the sites take Scheduler::submit_mutex as well.
@@ -683,6 +733,10 @@ Frame* Presenter::PrepareLastFrame() {
         if (result == vk::Result::eTimeout) {
             continue;
         }
+        // sotc: the device-lost report of the other paths (SOTC_CRUMBS, sotc_crumbs.h).
+        if (SotcCrumbs::kOn && result == vk::Result::eErrorDeviceLost) {
+            instance.ReportDeviceFault();
+        }
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
     }
@@ -859,9 +913,20 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     if (!upscaled.scene && dlss_repeat && dlss_last.scene && cpu_address == dlss_last_address) {
         upscaled = dlss_last;
         dlss_last = Dlssg::Upscaled{};
+        ++PresentDiag::repeat;
     } else {
         dlss_last = upscaled.scene && !upscaled.scene_low ? upscaled : Dlssg::Upscaled{};
+        if (Dlssg::SuperResolutionUpscaling()) {
+            ++(upscaled.scene ? (upscaled.scene_low ? PresentDiag::low : PresentDiag::scene)
+                              : (cpu_address == dlss_last_address ? PresentDiag::same_buffer
+                                                                  : PresentDiag::none));
+            // sotc: menu path frames are left out, so that they neither count nor reset it.
+            if (!upscaled.scene || !upscaled.scene_low) {
+                PresentDiag::NotePicture(static_cast<bool>(upscaled.scene));
+            }
+        }
     }
+    PresentDiag::Report();
     dlss_last_address = cpu_address;
     if (Dlssg::SuperResolutionAvailable() && Dlssg::CompareMode()) {
         BbOverlay::SetUpscalerLabel(upscaled.scene && !upscaled.scene_low ? Dlssg::ModeName()
@@ -1705,6 +1770,10 @@ Frame* Presenter::GetRenderFrame() {
 
     // Wait for the presentation to be finished so all frame resources are free
     while (wait() != vk::Result::eSuccess) {
+        // sotc: the device-lost report of the other paths (SOTC_CRUMBS, sotc_crumbs.h).
+        if (SotcCrumbs::kOn && result == vk::Result::eErrorDeviceLost) {
+            instance.ReportDeviceFault();
+        }
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
         // Retry if the waiting times out

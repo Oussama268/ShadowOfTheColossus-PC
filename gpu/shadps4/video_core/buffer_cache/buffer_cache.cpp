@@ -22,6 +22,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/memory_tracker.h"
+#include "video_core/sotc_crumbs.h"
 #include "video_core/sotc_stats.h"
 #include "video_core/buffer_cache/bpe_heap_guard.h"
 #include <optional>
@@ -164,7 +165,7 @@ void BufferCache::TickFrame() {
 }
 
 void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks,
-                                   bool guest_fault) {
+                                   bool guest_fault, u64 write_ahead, bool backward) {
     if (SotcStats::kCmdStats) SotcStats::inv_buffer.fetch_add(size, std::memory_order_relaxed);
     Core::MemoryManager::NoteHostWrite(device_addr, size, 9,
                                        reinterpret_cast<u64>(__builtin_return_address(0)));
@@ -173,8 +174,12 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         [this, device_addr, size, assume_locks] {
             ReadMemory(device_addr, size, true, assume_locks);
         },
-        guest_fault);
+        guest_fault, write_ahead, backward);
     SotcStats::mem_epoch.fetch_add(1, std::memory_order_release); // after the marks (reused binds)
+}
+
+bool BufferCache::MarkCleanRangeAsCpuModified(VAddr device_addr, u64 size) {
+    return memory_tracker->MarkCleanRangeAsCpuModified(device_addr, size);
 }
 
 void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
@@ -190,11 +195,24 @@ void BufferCache::DropGpuModified(VAddr device_addr, u64 size) {
     });
 }
 
-void BufferCache::MarkWriteAhead(VAddr addr) {
+u64 BufferCache::WriteAheadBytes() {
     static const u64 ahead = [] {
         const char* v = std::getenv("SOTC_WRITE_AHEAD_PAGES");
         return (v ? std::strtoull(v, nullptr, 10) : 15ULL) * 4_KB;
     }();
+    return ahead;
+}
+
+bool BufferCache::FuseWriteAheadEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SOTC_FUSE_WRITE_AHEAD");
+        return !v || v[0] != '0';
+    }();
+    return enabled;
+}
+
+void BufferCache::MarkWriteAhead(VAddr addr) {
+    const u64 ahead = WriteAheadBytes();
     if (ahead == 0) {
         return;
     }
@@ -3111,6 +3129,7 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateArenaBlocks(u64 blocks) {
             const u64 budget = instance.GetTotalMemoryBudget();
             return budget != 0 && budget < (3584ull << 20) ? u64{16_MB} : ARENA_CHUNK_SIZE;
         }();
+        SotcCrumbs::cfg_arena_chunk.store(chunk_size, std::memory_order_relaxed); // start line
         const u64 chunk_blocks =
             exact ? blocks : std::max<u64>(chunk_size >> block_shift, blocks);
         const vk::MemoryAllocateInfo alloc_info = {
@@ -3459,6 +3478,7 @@ bool BufferCache::MaybeEvictCold(std::chrono::steady_clock::time_point now) {
                 bytes = capped;
             }
         }
+        SotcCrumbs::cfg_arena_evict.store(bytes, std::memory_order_relaxed); // sotc: start line
         return bytes;
     }();
     // sotc: SOTC_ARENA_EVICT_CHUNKS (default on): the limit is held against the video memory the
@@ -3882,6 +3902,41 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     std::scoped_lock lk{Vulkan::Scheduler::submit_mutex};
     const auto bind_start = std::chrono::steady_clock::now();
     auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+    // sotc: the bind goes into the submit ring of the device-lost report (sotc_crumbs.h;
+    // submit_mutex is held), and a bind that failed goes into the user's log: only a lost device
+    // stopped here, without a word about memory, and any other failure (out of device memory)
+    // went on unseen with the ranges unbound. Logging only; the first 16 failures and then every
+    // 256th, a failing bind can repeat on every submit.
+    if (SotcCrumbs::kOn || submit_result != vk::Result::eSuccess) {
+        size_t num_ranges = 0;
+        for (const auto& binds : pending_binds) {
+            num_ranges += binds.binds.size();
+        }
+        if (SotcCrumbs::kOn) {
+            SotcCrumbs::submits.Record(SotcCrumbs::Sparse,
+                                       static_cast<u64>(reinterpret_cast<uintptr_t>(
+                                           static_cast<VkSemaphore>(signal_sema))),
+                                       signal_tick, static_cast<u32>(pending_binds.size()),
+                                       static_cast<u32>(num_ranges),
+                                       static_cast<int32_t>(submit_result));
+        }
+        static u64 failures = 0;
+        if (submit_result != vk::Result::eSuccess && (failures++ < 16 || failures % 256 == 0)) {
+            std::fprintf(stderr,
+                         "SOTC sparse bind failed (%llu): %s, tick %llu, %zu ranges in %zu "
+                         "arenas; arenas %llu MiB, VRAM %llu/%llu MiB\n",
+                         static_cast<unsigned long long>(failures),
+                         vk::to_string(submit_result).c_str(),
+                         static_cast<unsigned long long>(signal_tick), num_ranges,
+                         pending_binds.size(),
+                         static_cast<unsigned long long>(SotcStats::arena_bytes.load() >> 20),
+                         static_cast<unsigned long long>(SotcStats::vram_used.load() >> 20),
+                         static_cast<unsigned long long>(SotcStats::vram_budget.load() >> 20));
+        }
+        if (SotcCrumbs::kOn && submit_result == vk::Result::eErrorDeviceLost) {
+            instance.ReportDeviceFault();
+        }
+    }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     // sotc: a bind of many ranges (an arena migration rebinds all of them) can take long.
     if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -1,10 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
@@ -12,6 +16,7 @@
 
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/thread.h"
 #include "common/types.h"
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
@@ -20,6 +25,7 @@
 #include "video_core/renderer_vulkan/vk_dlssg.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/sotc_crumbs.h"
 #include "video_core/sotc_stats.h"
 
 #include <vk_mem_alloc.h>
@@ -255,7 +261,103 @@ std::string Instance::GetDriverVersionName() {
     return GetReadableVersion(version);
 }
 
+// sotc: what the user's log needs to explain a device lost without another run: video memory
+// (the gauges behind the "SOTC VRAM" line of videoout/driver.cpp, refreshed by the texture cache
+// collector at most 20 ms before), how long ago the game loaded an area, the last queue submits
+// (sotc_crumbs.h). Nothing here calls the driver: what the driver reports per heap is
+// SotcDeviceLostHeaps, after the device fault report.
+static void SotcDeviceLostCrumbs() {
+    const auto mib = [](u64 bytes) { return static_cast<unsigned long long>(bytes >> 20); };
+    const auto get = [](const std::atomic<uint64_t>& v) {
+        return static_cast<u64>(v.load(std::memory_order_relaxed));
+    };
+    const u64 now_ms = SotcCrumbs::NowMs();
+    const u64 load_ms = SotcCrumbs::last_load_ms.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "SOTC device lost: reported by thread %s at %llu ms; ",
+                 Common::GetCurrentThreadName().c_str(), static_cast<unsigned long long>(now_ms));
+    if (load_ms != 0) {
+        std::fprintf(stderr, "last save/area load %.1f s before\n",
+                     static_cast<double>(now_ms - std::min(now_ms, load_ms)) / 1000.0);
+    } else {
+        std::fprintf(stderr, "no save/area load seen in this session\n");
+    }
+    std::fprintf(stderr,
+                 "SOTC device lost: VRAM %llu/%llu MiB (VMA blocks %llu MiB holding %llu MiB, "
+                 "buffer arenas %llu MiB in %llu allocations, images %llu MiB in %llu), host heaps "
+                 "%llu MiB (VMA blocks %llu MiB), emergency collections %llu\n",
+                 mib(get(SotcStats::vram_used)), mib(get(SotcStats::vram_budget)),
+                 mib(get(SotcStats::vma_block_bytes)), mib(get(SotcStats::vma_allocation_bytes)),
+                 mib(get(SotcStats::arena_bytes)),
+                 static_cast<unsigned long long>(get(SotcStats::arena_allocs)),
+                 mib(get(SotcStats::image_bytes)),
+                 static_cast<unsigned long long>(get(SotcStats::image_count)),
+                 mib(get(SotcStats::host_heap_usage)), mib(get(SotcStats::host_vma_block_bytes)),
+                 static_cast<unsigned long long>(get(SotcStats::vram_emergency)));
+    SotcCrumbs::submits.Dump("graphics queue");
+    if (SotcCrumbs::cull_submits.count.load(std::memory_order_relaxed) != 0) {
+        SotcCrumbs::cull_submits.Dump("cull queue");
+    }
+    std::fflush(stderr);
+}
+
+// sotc: what the driver reports per heap now. It must run after the "Vulkan device lost" line and
+// the VK_EXT_device_fault report, on every return path of ReportDeviceFault: the query calls the
+// driver (VMA refreshes its budgets with vkGetPhysicalDeviceMemoryProperties2), and a stall or a
+// fault in it on a lost device must not keep that report out of the log.
+static void SotcDeviceLostHeaps(const Instance& instance) {
+    const auto mib = [](u64 bytes) { return static_cast<unsigned long long>(bytes >> 20); };
+    std::fflush(nullptr); // everything before it is written, whatever the query does
+    if (const VmaAllocator allocator = instance.GetAllocator()) {
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(allocator, budgets);
+        const auto& properties = instance.GetMemoryProperties();
+        for (u32 heap = 0; heap < properties.memoryHeapCount; ++heap) {
+            const bool local = static_cast<bool>(properties.memoryHeaps[heap].flags &
+                                                 vk::MemoryHeapFlagBits::eDeviceLocal);
+            std::fprintf(stderr,
+                         "SOTC device lost: heap %u (%s, %llu MiB): usage %llu / budget %llu MiB; "
+                         "VMA blocks %llu MiB in %u, holding %llu MiB in %u allocations\n",
+                         heap, local ? "device-local" : "host",
+                         mib(properties.memoryHeaps[heap].size), mib(budgets[heap].usage),
+                         mib(budgets[heap].budget), mib(budgets[heap].statistics.blockBytes),
+                         static_cast<unsigned>(budgets[heap].statistics.blockCount),
+                         mib(budgets[heap].statistics.allocationBytes),
+                         static_cast<unsigned>(budgets[heap].statistics.allocationCount));
+        }
+        std::fflush(stderr);
+    }
+}
+
 void Instance::ReportDeviceFault() const {
+    // sotc: several threads see the loss at once (submit, wait, present), and each caller stops
+    // the process right after this returns: the first one reports, the others (and a re-entry of
+    // the same thread) wait for it, at most 5 s, so its lines are not cut short, and add nothing.
+    // SOTC_CRUMBS=0: as before (no guard, no block).
+    static std::atomic<int> report_state{0}; // 0: none, 1: reporting, 2: done
+    // sotc: the heap lines are printed here, when the first reporter leaves by any return below
+    // (after the device fault report, see SotcDeviceLostHeaps), and before the waiting threads
+    // are let go.
+    struct ReportDone {
+        bool armed;
+        const Instance* instance;
+        ~ReportDone() {
+            if (armed) {
+                SotcDeviceLostHeaps(*instance);
+                report_state.store(2, std::memory_order_release);
+            }
+        }
+    } report_done{SotcCrumbs::kOn, this};
+    if (SotcCrumbs::kOn) {
+        int expected = 0;
+        if (!report_state.compare_exchange_strong(expected, 1)) {
+            report_done.armed = false;
+            for (int i = 0; i < 500 && report_state.load(std::memory_order_acquire) != 2; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            }
+            return;
+        }
+        SotcDeviceLostCrumbs();
+    }
     LOG_CRITICAL(Render_Vulkan, "Vulkan device lost");
     if (!device_fault) {
         LOG_CRITICAL(Render_Vulkan, "VK_EXT_device_fault unavailable, no fault details");
@@ -391,7 +493,26 @@ bool Instance::CreateDevice() {
     custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
-    vertex_input_dynamic_state = add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    // sotc: SOTC_NO_VIDS=1 (test switch) acts as if the GPU had no
+    // VK_EXT_vertex_input_dynamic_state, as older AMD drivers (RX 570 on 2.0.279): the vertex
+    // inputs are then baked into each pipeline and their formats are part of the pipeline key.
+    // The extension is not enabled on the device either. The shader cache of such a run goes to
+    // a folder of its own (cache_storage.cpp, ShaderTestTag).
+    static const bool no_vids = [] {
+        const char* v = std::getenv("SOTC_NO_VIDS");
+        return v && v[0] == '1';
+    }();
+    if (no_vids) {
+        std::fprintf(stderr, "GPU: VK_EXT_vertex_input_dynamic_state not used (SOTC_NO_VIDS=1)\n");
+    }
+    vertex_input_dynamic_state =
+        !no_vids && add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    if (!vertex_input_dynamic_state) {
+        // sotc: in the session log (the "Extension ... unavailable" line above is in the
+        // emulator log only): pipeline building and the pipeline key depend on it.
+        std::fprintf(stderr, "GPU: no dynamic vertex input: vertex layouts are part of the "
+                             "pipelines\n");
+    }
     // Games excessively leave restart enabled with lists when it isn't actually needed, and it
     // slows down KosmicKrisp due to unrolling. Revisit if KosmicKrisp moves this to mesh shaders.
     list_restart = driver_id != kDriverIdKosmicKrisp &&
@@ -863,6 +984,7 @@ void Instance::CreateAllocator() {
     if (const char* env = std::getenv("SOTC_VMA_BLOCK_MB")) {
         block_size = static_cast<u64>(std::strtoull(env, nullptr, 10)) << 20;
     }
+    SotcCrumbs::cfg_vma_block.store(block_size, std::memory_order_relaxed); // sotc: start line
     // sotc: SOTC_CMD_STATS counts device memory allocations (SOTC sys line).
     static const VmaDeviceMemoryCallbacks memory_callbacks = {
         .pfnAllocate = [](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize, void*) {

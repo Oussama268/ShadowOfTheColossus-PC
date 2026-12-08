@@ -125,8 +125,12 @@ public:
     void FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds);
     void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds);
     u32 ReadDataFromGds(u32 gsd_offset);
-    bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
-    bool InvalidateMemoryOnGuestFault(VAddr addr, u64 size);
+    bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false,
+                          bool with_write_ahead = false, bool backward = false);
+    bool InvalidateMemoryOnGuestFault(VAddr addr, u64 size, bool with_write_ahead = false,
+                                      bool backward = false);
+    /// sotc: pre-invalidates clean pages before bulk C-runtime writes (memset/memcpy/memmove).
+    void PreInvalidateBulkWrite(VAddr addr, u64 size);
     /// sotc: after a guest write fault at addr (BufferCache::MarkWriteAhead).
     void MarkWriteAhead(VAddr addr) {
         buffer_cache.MarkWriteAhead(addr);
@@ -338,6 +342,8 @@ private:
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
     Common::SharedFirstMutex mapped_ranges_mutex;
+    /// sotc: moved by every change of mapped_ranges, under its lock (IsMapped's per-thread cache).
+    std::atomic<u64> mapped_ranges_gen{1};
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
@@ -598,6 +604,7 @@ private:
     FastBindState fast_bind{};
     bool verify_pending{};
     u64 verify_uploads{};
+    u64 verify_buf_uploads{}, verify_img_refreshes{}; // sotc: SOTC_FAST_BIND_VERIFY detail
     std::vector<vk::DescriptorBufferInfo> verify_buffers;
     std::vector<vk::DescriptorImageInfo> verify_images;
     bool fast_bind_hit{};

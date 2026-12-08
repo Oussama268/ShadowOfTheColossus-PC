@@ -11,6 +11,7 @@
 #include <tuple>
 #include <vector>
 #include <utility>
+#include <boost/container/small_vector.hpp>
 #include <boost/icl/interval_map.hpp>
 #include <boost/icl/interval_set.hpp>
 #include <mutex>
@@ -268,6 +269,57 @@ struct PageManager::Impl {
     static constexpr size_t NUM_ADDRESS_LOCKS = NUM_ADDRESS_PAGES / NUM_REGION_PAGES;
     inline static Vulkan::Rasterizer* rasterizer;
 
+    /// sotc: one lock for 16 pages (64 KiB) instead of one per page: a range of n pages took and
+    /// released n mutexes around each change of protection. From ludoviciphilip's fork (commit
+    /// 631a6401). Every path still takes its stripes in rising address order and holds them
+    /// while it protects, as it did with pages, and none touches guest memory while holding
+    /// one, so a fault handler never finds its own thread holding the stripe it wants.
+    /// Changed here: the shift is read at run time and `locks` stays keyed by an index (page >>
+    /// shift) in a table of the old shape, so SOTC_PAGE_LOCK_STRIPE=0 gives the per-page locks
+    /// back for an A/B. The fork made it a constant of the table's type.
+    static u32 LockShift() {
+        static const u32 shift = [] {
+            const char* v = std::getenv("SOTC_PAGE_LOCK_STRIPE");
+            return v && v[0] == '0' ? 0u : 4u;
+        }();
+        return shift;
+    }
+
+    /// sotc: the stripes a call holds, as runs of consecutive stripes. The fork listed every
+    /// stripe in a small_vector<u64, 32>, which allocates past 2 MiB; untracking a large image
+    /// runs inside the write fault handler (a vectored exception handler on Windows), where the
+    /// per-page code allocated nothing. A run only ends where a 16 MiB table leaf is missing, so
+    /// these never leave their inline storage in practice.
+    struct HeldStripes {
+        boost::container::small_vector<std::pair<u64, u64>, 4> runs; // first, last
+    };
+
+    /// Pages are visited in rising order, so a stripe is either the last one taken or new.
+    void LockStripe(HeldStripes& held, u64 stripe) {
+        if (!held.runs.empty()) {
+            u64& last = held.runs.back().second;
+            if (last == stripe) {
+                return;
+            }
+            locks[stripe].lock();
+            if (last + 1 == stripe) {
+                last = stripe;
+                return;
+            }
+        } else {
+            locks[stripe].lock();
+        }
+        held.runs.emplace_back(stripe, stripe);
+    }
+
+    void UnlockStripes(const HeldStripes& held) {
+        for (const auto& [first, last] : held.runs) {
+            for (u64 stripe = first; stripe <= last; ++stripe) {
+                locks[stripe].unlock();
+            }
+        }
+    }
+
     Impl() = default;
     virtual ~Impl() = default;
 
@@ -288,7 +340,8 @@ struct PageManager::Impl {
         const u64 page_start = address >> PM_PAGE_BITS;
         const u64 page_end = std::min<u64>(Common::DivCeil(address + size, PM_PAGE_SIZE),
                                            NUM_ADDRESS_PAGES);
-        std::vector<u64> locked_pages;
+        const u32 lock_shift = LockShift();
+        HeldStripes held;
         u64 run_begin{};
         u64 run_pages{};
         Core::MemoryPermission run_perms{};
@@ -304,8 +357,7 @@ struct PageManager::Impl {
                 flush();
                 continue;
             }
-            locks[page].lock();
-            locked_pages.push_back(page);
+            LockStripe(held, page >> lock_shift);
             const auto perms = state->Perms();
             if (perms == Core::MemoryPermission::ReadWrite) {
                 flush();
@@ -321,9 +373,7 @@ struct PageManager::Impl {
             }
         }
         flush();
-        for (const u64 page : locked_pages) {
-            locks[page].unlock();
-        }
+        UnlockStripes(held);
     }
 
     /// sotc (Linux): true when the tracker read-protects the page holding address.
@@ -340,9 +390,10 @@ struct PageManager::Impl {
         if (!state) {
             return false;
         }
-        locks[page].lock();
+        const u64 stripe = page >> LockShift();
+        locks[stripe].lock();
         Protect(page << PM_PAGE_BITS, PM_PAGE_SIZE, state->Perms());
-        locks[page].unlock();
+        locks[stripe].unlock();
         return true;
     }
 
@@ -351,7 +402,9 @@ struct PageManager::Impl {
         const size_t start_page = begin >> PM_PAGE_BITS;
         const size_t end_page = end >> PM_PAGE_BITS;
         cached_pages.reserve(start_page, end_page);
-        locks.reserve(start_page, end_page);
+        // sotc: `locks` is indexed by stripe. A leaf of cached_pages (4096 pages) always lies in
+        // one leaf of locks, so every page with a state has its stripe's lock.
+        locks.reserve(start_page >> LockShift(), end_page >> LockShift());
     }
 
     void UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) {
@@ -386,13 +439,16 @@ struct PageManager::Impl {
             EnsurePages(aligned_addr, aligned_end);
         }
 
+        const u32 lock_shift = LockShift();
+        HeldStripes held;
+
         for (u64 page = page_start; page != page_end; ++page) {
             PageState* state = cached_pages.find(page);
             if (!state) {
                 continue;
             }
 
-            locks[page].lock();
+            LockStripe(held, page >> lock_shift);
 
             const auto old_perms = state->Perms();
             if (page == page_start) {
@@ -424,11 +480,7 @@ struct PageManager::Impl {
         // Add pending (un)protect action
         release_pending();
 
-        for (u64 page = page_start; page != page_end; ++page) {
-            if (auto* lock = locks.find(page)) {
-                lock->unlock();
-            }
-        }
+        UnlockStripes(held);
     }
 
     void UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bounds,
@@ -437,6 +489,22 @@ struct PageManager::Impl {
         const u64 base_page = base_addr >> PM_PAGE_BITS;
         const u64 page_start = bounds.start_word * PAGES_PER_WORD + bounds.start_page;
         const u64 page_end = bounds.end_word * PAGES_PER_WORD + bounds.end_page + 1;
+        if (page_start >= page_end) {
+            return;
+        }
+        // sotc: a region is one leaf of cached_pages (16 MiB, aligned) and its stripes are
+        // consecutive in one leaf of locks: both are looked up once instead of once per page
+        // (ludoviciphilip's fork, commit 631a6401).
+        ASSERT((base_page & (NUM_REGION_PAGES - 1)) == 0);
+        ASSERT(page_end <= NUM_REGION_PAGES);
+
+        PageState* const page_base = cached_pages.find(base_page);
+        if (!page_base) {
+            return;
+        }
+        const u32 lock_shift = LockShift();
+        auto* const lock_base = locks.find(base_page >> lock_shift);
+        ASSERT(lock_base != nullptr);
 
         Core::MemoryPermission perms{};
         u64 range_begin = base_page + page_start;
@@ -452,15 +520,16 @@ struct PageManager::Impl {
             }
         };
 
+        const u64 stripe_start = page_start >> lock_shift;
+        const u64 stripe_end = (page_end - 1) >> lock_shift;
+        for (u64 stripe = stripe_start; stripe <= stripe_end; ++stripe) {
+            lock_base[stripe].lock();
+        }
+
         for (u64 page = page_start; page != page_end; ++page) {
-            PageState* state = cached_pages.find(base_page + page);
-            if (!state) {
-                continue;
-            }
+            PageState& state = page_base[page];
 
-            locks[base_page + page].lock();
-
-            const auto old_perms = state->Perms();
+            const auto old_perms = state.Perms();
             if (page == page_start) {
                 perms = old_perms;
             }
@@ -468,7 +537,7 @@ struct PageManager::Impl {
             // Apply the change to the page state
             const bool update_write = write_op != PageOp::None && write_mask.GetPage(page);
             const bool update_read = read_op != PageOp::None && read_mask.GetPage(page);
-            const auto new_perms = state->Update(write_op, update_write, read_op, update_read);
+            const auto new_perms = state.Update(write_op, update_write, read_op, update_read);
 
             if (new_perms != perms) [[unlikely]] {
                 // If the protection changed add pending (un)protect action
@@ -494,10 +563,8 @@ struct PageManager::Impl {
         // Add pending (un)protect action
         release_pending();
 
-        for (u64 page = page_start; page != page_end; ++page) {
-            if (auto* lock = locks.find(base_page + page)) {
-                lock->unlock();
-            }
+        for (u64 stripe = stripe_start; stripe <= stripe_end; ++stripe) {
+            lock_base[stripe].unlock();
         }
     }
 
@@ -944,7 +1011,7 @@ struct SignalImpl : public PageManager::Impl {
             return false;
         }
         {
-            std::scoped_lock lock{self->locks[page]};
+            std::scoped_lock lock{self->locks[page >> LockShift()]};
             if (state->num_read_watchers != 0) {
                 return false; // a GPU write protected it just now
             }
@@ -988,13 +1055,39 @@ struct SignalImpl : public PageManager::Impl {
             }
             NoteReadFault(context, addr, is_gpu_thread, true);
             SotcStats::fault_rip = reinterpret_cast<u64>(Common::GetRip(context));
+            // sotc: SOTC_FUSE_WRITE_AHEAD (BufferCache::FuseWriteAheadEnabled): the invalidation
+            // marks the write-ahead pages itself.
+            const bool fuse_ahead = VideoCore::BufferCache::FuseWriteAheadEnabled();
+            // sotc: a guest thread whose write fault lies below its previous one, within one
+            // write-ahead of it, is copying downwards (an overlapping memmove, a stack-like
+            // fill): the clean pages below the fault are marked instead of those above, which
+            // such a copy never reaches (one fault per page otherwise). Needs the fused path.
+            // From ludoviciphilip's fork (commit 2e8d8b19). SOTC_BACKWARD_WRITE_AHEAD=0: forward
+            // only.
+            static const bool backward_enabled = [] {
+                const char* v = std::getenv("SOTC_BACKWARD_WRITE_AHEAD");
+                return !v || v[0] != '0';
+            }();
+            static thread_local VAddr last_write_fault_page = 0;
+            const VAddr fault_page = PageManager::GetPageAddr(addr);
+            const u64 ahead = VideoCore::BufferCache::WriteAheadBytes();
+            const bool backward = backward_enabled && fuse_ahead && !is_gpu_thread &&
+                                  fault_page < last_write_fault_page &&
+                                  (last_write_fault_page - fault_page) <=
+                                      PageManager::PM_PAGE_SIZE + ahead;
+            if (!is_gpu_thread) {
+                last_write_fault_page = fault_page;
+            }
             const bool handled = is_gpu_thread
-                                     ? rasterizer->InvalidateMemory(addr, size, true)
-                                     : rasterizer->InvalidateMemoryOnGuestFault(addr, size);
+                                     ? rasterizer->InvalidateMemory(addr, size, true, fuse_ahead)
+                                     : rasterizer->InvalidateMemoryOnGuestFault(
+                                           addr, size, fuse_ahead, backward);
             if (!handled) {
                 return false;
             }
-            rasterizer->MarkWriteAhead(addr);
+            if (!fuse_ahead) {
+                rasterizer->MarkWriteAhead(addr);
+            }
             RepairStuckWriteFault(context, addr);
             return true;
         } else {

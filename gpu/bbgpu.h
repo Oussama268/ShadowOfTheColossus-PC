@@ -22,6 +22,8 @@ int bbgpu_init(const BbGpuConfig *config);
 uintptr_t bbgpu_resolve(const char *scoped_nid);
 /* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */
 int bbgpu_handle_fault(void *ucontext, void *address);
+/* sotc: marks clean pages in [address, address + size) CPU-modified before bulk C-runtime writes. */
+void bbgpu_invalidate_write(uintptr_t address, uint64_t size);
 /* sotc: the GPU command thread or the draw recording thread (faults handled inline). */
 int bbgpu_is_gpu_side_thread(void);
 /* sotc: game flips so far (the loader's hang watchdog). */
