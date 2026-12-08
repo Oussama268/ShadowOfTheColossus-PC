@@ -7,6 +7,7 @@
 #include <deque>
 #include <vector>
 
+#include "common/alignment.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/region_manager.h"
 #include "video_core/sotc_stats.h"
@@ -71,12 +72,7 @@ public:
         IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
             const auto bounds = manager->GetBounds(offset, size);
             manager->Lock(bounds);
-            u64 run = 0;
-            while (run < size &&
-                   !manager->template IsRegionModified<Type::GPU>(offset + run, BYTES_PER_PAGE) &&
-                   !manager->template IsRegionModified<Type::CPU>(offset + run, BYTES_PER_PAGE)) {
-                run += BYTES_PER_PAGE;
-            }
+            const u64 run = manager->CountCleanRunLocked(offset, size);
             if (run != 0) {
                 manager->template ChangeRegionState<StateOp::Set, StateOp::None, false>(offset,
                                                                                         run);
@@ -141,32 +137,100 @@ public:
         SotcStats::mem_epoch.fetch_add(1, std::memory_order_release); // after the marks
     }
 
+    /// sotc: pre-invalidates clean pages in a bulk C-runtime write without touching GPU-modified
+    /// pages or allocating trackers for untouched 16 MiB regions (a range with no region yet is
+    /// not write-protected by this tracker). From ludoviciphilip's fork (commit 2e8d8b19).
+    bool MarkCleanRangeAsCpuModified(VAddr cpu_addr, u64 size) noexcept {
+        if (size == 0) {
+            return false;
+        }
+        bool any = false;
+        IteratePages(cpu_addr, size, [&any](RegionManager* manager, u64 offset, u64 seg_size) {
+            any |= manager->MarkCleanRangeAsCpuModified(offset, seg_size);
+        });
+        if (any) {
+            SotcStats::mem_epoch.fetch_add(1, std::memory_order_release);
+        }
+        return any;
+    }
+
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
-    /// sotc: guest_fault (a guest thread's write fault) feeds the repeat-fault grace.
-    void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush,
-                          bool guest_fault = false) noexcept {
+    /// sotc: guest_fault (a guest thread's write fault) feeds the repeat-fault grace; when
+    /// `write_ahead` > 0 and no GPU data needs flushing in a single region, extends the unprotect
+    /// into consecutive clean pages (forward, or backward when `backward` is true) so fault +
+    /// write-ahead share one lock and one mprotect().
+    /// Otherwise (GPU data to flush, a range over two regions, a run cut by the region's end)
+    /// MarkAheadAsCpuModified follows as it did, forward only. From ludoviciphilip's fork
+    /// (commits 9cfcdf25, 2e8d8b19); SOTC_FUSE_WRITE_AHEAD=0 makes the callers pass write_ahead 0.
+    void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush, bool guest_fault = false,
+                          u64 write_ahead = 0, bool backward = false) noexcept {
         SotcStats::mem_epoch.fetch_add(1, std::memory_order_relaxed); // reused binds
-        if (readbacks_mode == GpuReadbacksMode::Disabled) {
+        if (readbacks_mode == GpuReadbacksMode::Disabled && write_ahead == 0) {
             return MarkRegionAsCpuModified(cpu_addr, size);
         }
         bool should_flush = false;
-        IteratePages(cpu_addr, size, [&should_flush, guest_fault](RegionManager* manager,
-                                                                 u64 offset, u64 size) {
-            const auto bounds = manager->GetBounds(offset, size);
-            manager->Lock(bounds);
-            if (guest_fault) {
-                manager->NoteGuestWriteFaultLocked(offset);
-            }
-            const bool modified = manager->template IsRegionModified<Type::GPU>(offset, size);
-            if (!modified) {
-                manager->template ChangeRegionState<StateOp::Set, StateOp::None, false>(offset,
-                                                                                        size);
-            }
-            should_flush |= modified;
-            manager->Unlock(bounds);
-        });
+        const bool single_region =
+            size > 0 &&
+            ((cpu_addr + size - 1) >> HIGHER_PAGE_BITS) == (cpu_addr >> HIGHER_PAGE_BITS);
+        VAddr spill_addr = 0;
+        u64 spill_bytes = 0;
+        const auto check_modified = [this](RegionManager* manager, u64 offset, u64 len) {
+            return readbacks_mode != GpuReadbacksMode::Disabled &&
+                   manager->template IsRegionModified<Type::GPU>(offset, len);
+        };
+        IteratePages(cpu_addr, size,
+                     [&should_flush, guest_fault, write_ahead, backward, single_region, &spill_addr,
+                      &spill_bytes, &check_modified](RegionManager* manager, u64 offset,
+                                                     u64 seg_size) {
+                         const auto bounds = manager->GetBounds(offset, seg_size);
+                         manager->Lock(bounds);
+                         if (guest_fault) {
+                             manager->NoteGuestWriteFaultLocked(offset);
+                         }
+                         const bool modified = check_modified(manager, offset, seg_size);
+                         if (!modified) {
+                             u64 mark_offset = offset;
+                             u64 mark_size = seg_size;
+                             if (write_ahead > 0 && single_region) {
+                                 const u64 page_start = Common::AlignDown(offset, BYTES_PER_PAGE);
+                                 const u64 next_off =
+                                     Common::AlignUp(offset + seg_size, BYTES_PER_PAGE);
+                                 if (backward) {
+                                     const u64 run = manager->CountCleanRunBackwardLocked(
+                                         page_start, write_ahead);
+                                     if (run > 0) {
+                                         mark_offset = page_start - run;
+                                         mark_size = next_off - mark_offset;
+                                     }
+                                 } else {
+                                     const u64 run =
+                                         manager->CountCleanRunLocked(next_off, write_ahead);
+                                     if (run > 0) {
+                                         mark_offset = page_start;
+                                         mark_size = (next_off + run) - page_start;
+                                     }
+                                     if (next_off + run == HIGHER_PAGE_SIZE && run < write_ahead) {
+                                         spill_addr = manager->CpuAddress() + HIGHER_PAGE_SIZE;
+                                         spill_bytes = write_ahead - run;
+                                     }
+                                 }
+                             }
+                             manager->template ChangeRegionState<StateOp::Set, StateOp::None,
+                                                                 false>(mark_offset, mark_size);
+                         }
+                         should_flush |= modified;
+                         manager->Unlock(bounds);
+                     });
         if (should_flush) {
             on_flush();
+            if (write_ahead > 0 && !backward) {
+                MarkAheadAsCpuModified(Common::AlignUp(cpu_addr + size, BYTES_PER_PAGE),
+                                       write_ahead);
+            }
+        } else if (spill_bytes > 0) {
+            MarkAheadAsCpuModified(spill_addr, spill_bytes);
+        } else if (!single_region && write_ahead > 0 && !backward) {
+            MarkAheadAsCpuModified(Common::AlignUp(cpu_addr + size, BYTES_PER_PAGE), write_ahead);
         }
     }
 

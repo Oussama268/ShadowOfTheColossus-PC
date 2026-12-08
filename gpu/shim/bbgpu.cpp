@@ -502,6 +502,30 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
     return Core::Signals::Instance()->DispatchAccessViolation(ucontext, address) ? 1 : 0;
 }
 
+// sotc: the game's memset/memcpy/memmove are the host's (src/runtime.c), and a block of n tracked
+// pages cost up to n write faults (the write-ahead only helps a copy that runs upwards; an
+// overlapping memmove runs downwards). Before such a call writes, the clean pages of its
+// destination are marked CPU-modified and unprotected in one pass, as the faults would have
+// done one by one. Pages holding GPU results stay protected (the write still faults and reads
+// them back first), and a destination that is not GPU-mapped as a whole is left to the faults.
+// Runs on the calling guest thread, outside any fault handler. From ludoviciphilip's fork
+// (commit 2e8d8b19), where the switch is SOTC_BULK_INVALIDATE. SOTC_PREINVALIDATE=0: off.
+extern "C" void bbgpu_invalidate_write(uintptr_t address, uint64_t size) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SOTC_PREINVALIDATE");
+        return !v || v[0] != '0';
+    }();
+    if (!enabled || size == 0) {
+        return;
+    }
+    auto* memory = Core::Memory::Instance();
+    auto* rasterizer = memory ? memory->GetRasterizer() : nullptr;
+    if (!rasterizer || rasterizer->IsGpuSideThread()) {
+        return;
+    }
+    rasterizer->PreInvalidateBulkWrite(address, size);
+}
+
 extern "C" void bbgpu_set_fps_target_slot(void* slot) {
     SotcFpsCap::target_slot.store(slot, std::memory_order_relaxed);
 }
