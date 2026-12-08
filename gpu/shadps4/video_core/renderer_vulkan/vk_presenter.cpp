@@ -60,8 +60,23 @@ namespace Vulkan {
 // was taken out of the tonemap). Printed only when frames without a picture come among upscaled
 // ones: the double vignette flicker after slow first starts was exactly that (half and half,
 // the composite into one of the two video out buffers not captured; TextureCache::RegisterImage).
+// sotc: "among" means interleaved, not merely in the same 5 s: every normal change between
+// gameplay and a loading screen or a menu without a composite has both kinds in one window (a
+// line per transition, none of them the symptom). `switches` counts the changes between "a full
+// upscaled picture" and "no picture" (menu path frames neither count nor reset it): one for a
+// transition, two for a menu round trip, dozens for the flicker. At least MinSwitches in the
+// window, and at most MaxLines lines in a session.
 namespace PresentDiag {
-std::atomic<uint32_t> scene{0}, repeat{0}, low{0}, same_buffer{0}, none{0};
+std::atomic<uint32_t> scene{0}, repeat{0}, low{0}, same_buffer{0}, none{0}, switches{0};
+constexpr uint32_t MinSwitches = 4;
+constexpr uint32_t MaxLines = 20;
+/// Called for each counted present that has a full upscaled picture or none (present thread).
+void NotePicture(bool has_picture) {
+    static bool last_had = true;
+    if (has_picture != std::exchange(last_had, has_picture)) {
+        ++switches;
+    }
+}
 void Report() {
     static int64_t last_ms = 0;
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -73,14 +88,17 @@ void Report() {
     const bool first = last_ms == 0;
     last_ms = now;
     const uint32_t s = scene.exchange(0), r = repeat.exchange(0), l = low.exchange(0),
-              b = same_buffer.exchange(0), n = none.exchange(0);
-    // Only the symptom: frames without a picture among upscaled ones in the same 5 s (a menu or
-    // loading screen has none upscaled; a normal session has none without).
-    if (!first && s && b + n) {
+              b = same_buffer.exchange(0), n = none.exchange(0), sw = switches.exchange(0);
+    // Only the symptom: frames without a picture interleaved with upscaled ones in the same 5 s
+    // (a menu or loading screen has none upscaled; a normal session has none without; a
+    // transition between the two switches once).
+    static uint32_t lines = 0;
+    if (!first && s && b + n && sw >= MinSwitches && lines < MaxLines) {
+        ++lines;
         std::fprintf(stderr,
                      "SOTC PRESENT 5 s: upscaled %u, repeated %u, menu path %u, "
-                     "same buffer without a picture %u, no picture %u\n",
-                     s, r, l, b, n);
+                     "same buffer without a picture %u, no picture %u, switches %u%s\n",
+                     s, r, l, b, n, sw, lines == MaxLines ? " (last line of this session)" : "");
     }
 }
 } // namespace PresentDiag
@@ -902,6 +920,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             ++(upscaled.scene ? (upscaled.scene_low ? PresentDiag::low : PresentDiag::scene)
                               : (cpu_address == dlss_last_address ? PresentDiag::same_buffer
                                                                   : PresentDiag::none));
+            // sotc: menu path frames are left out, so that they neither count nor reset it.
+            if (!upscaled.scene || !upscaled.scene_low) {
+                PresentDiag::NotePicture(static_cast<bool>(upscaled.scene));
+            }
         }
     }
     PresentDiag::Report();
