@@ -338,6 +338,8 @@ private:
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
     Common::SharedFirstMutex mapped_ranges_mutex;
+    /// sotc: moved by every change of mapped_ranges, under its lock (IsMapped's per-thread cache).
+    std::atomic<u64> mapped_ranges_gen{1};
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;

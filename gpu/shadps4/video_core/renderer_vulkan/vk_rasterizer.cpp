@@ -6739,10 +6739,43 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
         // Memory range wrapped the address space, cannot be mapped.
         return false;
     }
-    const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
-
+    // sotc: each thread remembers the last four mapped intervals that answered yes (every write
+    // fault asks, and so does every tracked image). An entry is good for one generation of
+    // mapped_ranges: MapMemory and UnmapMemory, its only writers, move the generation while they
+    // hold the lock exclusively, and it is read here under the shared lock. An interval_set joins
+    // touching intervals, so a range is contained exactly when one interval holds it. From
+    // ludoviciphilip's fork (commit 631a6401). SOTC_ISMAPPED_CACHE=0: the lookup as before.
+    static const bool cache_enabled = [] {
+        const char* v = std::getenv("SOTC_ISMAPPED_CACHE");
+        return !v || v[0] != '0';
+    }();
+    const VAddr end = addr + size;
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-    return boost::icl::contains(mapped_ranges, range);
+    if (!cache_enabled) {
+        return boost::icl::contains(
+            mapped_ranges, decltype(mapped_ranges)::interval_type::right_open(addr, end));
+    }
+    const u64 gen = mapped_ranges_gen.load(std::memory_order_relaxed);
+    struct MappedCacheSlot {
+        const Rasterizer* owner{};
+        u64 gen{};
+        VAddr lo{};
+        VAddr hi{};
+    };
+    static thread_local std::array<MappedCacheSlot, 4> cache{};
+    static thread_local u32 next_slot = 0;
+    for (const auto& s : cache) {
+        if (s.owner == this && s.gen == gen && addr >= s.lo && end <= s.hi) [[likely]] {
+            return true;
+        }
+    }
+    const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, end);
+    const auto it = mapped_ranges.find(range);
+    if (it != mapped_ranges.end() && it->lower() <= addr && end <= it->upper()) {
+        cache[next_slot++ & 3u] = {this, gen, it->lower(), it->upper()};
+        return true;
+    }
+    return false;
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
@@ -6750,6 +6783,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        mapped_ranges_gen.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -6794,6 +6828,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        mapped_ranges_gen.fetch_add(1, std::memory_order_relaxed);
     }
     // sotc: SOTC_VIS_DIRECT v2: memory a visibility dispatch wrote directly is given back only once
     // the GPU finished the dispatches queued so far (a late write would land in memory the game
