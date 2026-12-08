@@ -501,11 +501,15 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
 // done one by one. Pages holding GPU results stay protected (the write still faults and reads
 // them back first), and a destination that is not GPU-mapped as a whole is left to the faults.
 // Runs on the calling guest thread, outside any fault handler. From ludoviciphilip's fork
-// (commit 2e8d8b19), where the switch is SOTC_BULK_INVALIDATE. SOTC_PREINVALIDATE=0: off.
+// (commit 2e8d8b19), where the switch is SOTC_BULK_INVALIDATE.
+// sotc: off unless SOTC_PREINVALIDATE=1. On the ride across the map (RTX 3060, 8 Dec) it doubled the
+// frames over 50 ms (22, 18, 26, 25 with it against 10, 7, 12, 12 without, same build), at the
+// same average FPS: the destination's images are marked dirty and re-uploaded in the frame of the
+// copy, where the faults spread that work out.
 extern "C" void bbgpu_invalidate_write(uintptr_t address, uint64_t size) {
     static const bool enabled = [] {
         const char* v = std::getenv("SOTC_PREINVALIDATE");
-        return !v || v[0] != '0';
+        return v && v[0] == '1';
     }();
     if (!enabled || size == 0) {
         return;
