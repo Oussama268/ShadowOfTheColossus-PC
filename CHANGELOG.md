@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.79.1-opt19 — 2026-12-08
+- **Tudo da v0.79.1 do repositório principal**: o atalho DrawReplay volta a vir desligado por padrão, por causa dos
+  retângulos cinza e brancos no céu, na poeira e nas partículas (#488, #504). A 0.79-opt18 vinha com ele ligado. Nas
+  nossas cenas de teste desligar não custou FPS. `SOTC_DRAWREPLAY=1` religa.
+- **Placas e drivers sem "vertex input dynamic state" (RX 570 e outras AMD antigas): muito menos travadas ao entrar em
+  áreas novas.** Nesses drivers nenhum pipeline gráfico era compilado em segundo plano: um log de RX 570 tinha 882
+  compilações na thread de desenho, cerca de 68 s de travadas em 12 minutos. Agora elas vão para as threads de
+  compilação, como nas outras placas, e a tradução dos shaders também. Simulando esse driver numa RTX 3060, com os
+  caches vazios: percurso de 47,2 para 56,4 FPS, quadros acima de 50 ms de 286 para 38, pior quadro de 1875 para 856 ms. Não testado numa placa real sem a
+  extensão. `SOTC_ASYNC_NO_VIDS=0` volta ao comportamento antigo.
+- **Intel Arc: fechamento dentro do driver ao salvar o cache de pipelines** (#191): o cache do driver era lido a cada
+  minuto enquanto outras threads compilavam pipelines. No driver da Intel no Windows ele agora é salvo só depois de
+  10 s sem pipelines novos e ao fechar a janela. Não testado em placa Intel. `SOTC_DRIVER_CACHE_PERIODIC=1` volta ao
+  salvamento periódico.
+- **Rastreamento de memória mais leve** (do fork de ludoviciphilip): travas sem alocação, travas por 64 KiB, falha de
+  escrita e marcação adiantada num passo só. A pré-invalidação de cópias grandes do mesmo fork fica desligada: no
+  percurso ela dobrou os quadros acima de 50 ms (`SOTC_PREINVALIDATE=1` liga).
+- **Texturas escritas pelo jogo no meio de um quadro**: os desenhos que reaproveitam a ligação do desenho anterior
+  não viam a textura marcada como alterada e usavam a imagem antiga até o fim do envio. Corrigido
+  (`SOTC_TEX_EPOCH=0` volta atrás). Achado lendo o código; não sabemos se é a causa dos retângulos.
+- **Cintilação nos cantos depois de um primeiro início lento com FSR 3.1/DLSS** (PR #490 do repositório principal, de
+  ludoviciphilip). `SOTC_VO_KEEP=0` desliga.
+- **Logs que explicam fechamentos e uso de memória**: quando o driver perde o dispositivo ("device lost"), o log traz a
+  memória de vídeo, os orçamentos, o tempo desde o último carregamento e os últimos 32 envios à GPU; a linha de
+  desempenho de cada minuto mostra orçamento, blocos, buffers e imagens. `SOTC_CRUMBS=0` desliga o registro de envios.
+- Desempenho (RTX 3060 Laptop, contra a 0.79-opt18, ordem alternada): igual nesta placa. Percurso 57,2 e 57,6 contra
+  57,5 e 57,6 FPS; colosso 3 49,7 e 49,2 contra 47,9 e 48,3 FPS; colosso 13 47,3 e 45,0 contra 45,9 e 46,1 FPS. Os
+  ganhos desta versão são para as placas e drivers citados acima. Perfil de PGO refeito. O cache de shaders não é refeito.
+
+### English
+- **Everything from the main repository's v0.79.1**: the DrawReplay shortcut is off by default again, because of the
+  grey and white rectangles over the sky, dust and particles (#488, #504). 0.79-opt18 shipped with it on. Turning it
+  off cost no FPS in our test scenes. `SOTC_DRAWREPLAY=1` turns it back on.
+- **Cards and drivers without "vertex input dynamic state" (RX 570 and other older AMD): far fewer stalls when entering
+  new areas.** On those drivers no graphics pipeline was compiled in the background: one RX 570 log had 882 compiles
+  on the draw thread, about 68 s of stalls in 12 minutes. They now go to the compile threads, as on other cards, and
+  so does shader translation. Simulating that driver on an RTX 3060 with empty caches: ride from 47.2 to 56.4 FPS,
+  frames over 50 ms from 286 to 38, worst frame from 1875 to 856 ms. Not tested on a real card without the extension. `SOTC_ASYNC_NO_VIDS=0`
+  restores the old behaviour.
+- **Intel Arc: crash inside the driver while saving the pipeline cache** (#191): the driver's cache was read every
+  minute while other threads compiled pipelines. On Intel's Windows driver it is now saved only after 10 s without new
+  pipelines and when the window closes. Not tested on Intel hardware. `SOTC_DRIVER_CACHE_PERIODIC=1` restores the
+  periodic save.
+- **Lighter memory tracking** (from ludoviciphilip's fork): locks without allocation, locks per 64 KiB, write fault
+  and write-ahead in one pass. The same fork's pre-invalidation of large copies stays off: on the ride it doubled the
+  frames over 50 ms (`SOTC_PREINVALIDATE=1` turns it on).
+- **Textures the game writes in the middle of a frame**: draws that reuse the previous draw's binding did not see the
+  texture marked as changed and used the old image until the end of the submit. Fixed (`SOTC_TEX_EPOCH=0` reverts).
+  Found by reading the code; we do not know whether it causes the rectangles.
+- **Flicker in the corners after a slow first start with FSR 3.1/DLSS** (the main repository's PR #490, by
+  ludoviciphilip). `SOTC_VO_KEEP=0` turns it off.
+- **Logs that explain crashes and memory use**: on a "device lost" the log has the video memory, the budgets, the time
+  since the last load and the last 32 GPU submits; the per-minute performance line shows budget, blocks, buffers and
+  images. `SOTC_CRUMBS=0` turns the submit record off.
+- Performance (RTX 3060 Laptop, against 0.79-opt18, alternated order): the same on this card. Ride 57.2 and 57.6 vs
+  57.5 and 57.6 FPS; colossus 3 49.7 and 49.2 vs 47.9 and 48.3 FPS; colossus 13 47.3 and 45.0 vs 45.9 and 46.1 FPS. This
+  version's gains are for the cards and drivers named above. PGO profile retrained. The shader cache is not rebuilt.
+
 ## 0.79-opt18 — 2026-12-03
 - **Tudo da v0.77, v0.78 e v0.79 do repositório principal**: sem engasgo longo depois de carregar um save em SSD,
   sombras suaves em AMD (#461), DrawReplay e a revisão do FAST_BIND de Lukto02 (thread de desenho mais leve), threads

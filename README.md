@@ -1,4 +1,4 @@
-# Shadow of the Colossus — PC native port · v0.79-opt18
+# Shadow of the Colossus — PC native port · v0.79.1-opt19
 
 <a href="https://recomplauncher.com/game/shadowofthecolossus-pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
@@ -351,6 +351,7 @@ chmod +x SotC-PC-*-linux-x86_64.AppImage
 
 | Version | Improvements and fixes |
 |---|---|
+| **0.79.1-opt19** | Everything from the main repository's v0.79.1 (DrawReplay off by default again: grey/white rectangles, #488, #504). **GPUs without vertex input dynamic state (RX 570, older AMD drivers):** graphics pipelines compile in the background (simulated on an RTX 3060 with empty caches: ride 47.2 → 56.4 FPS, frames over 50 ms 286 → 38). **Intel Arc:** the driver cache is no longer read while pipelines compile (#191). Lighter memory tracking (ludoviciphilip). Reused binds see textures the game rewrote. Device-lost and memory details in every log. |
 | **0.79.1** | 🖼️ **Grey/white rectangles over the sky, dust and particles fixed** (#488, #504: DrawReplay off by default again, `SOTC_DRAWREPLAY=1` turns it on). 🐧 Linux: Xbox button icons in the AppImage (#481), SOTC_PIN, FSR 3 frame generation only (#513). |
 | **0.79-opt18** | Everything from the main repository's v0.77, v0.78 and v0.79 (DrawReplay and FAST_BIND review, SMT thread placement, Arc A-series fix, F1 with RecompLauncher). **4 GB cards (#171):** buffer memory in 16 MB blocks that can empty, so far less time over the video memory budget. **Faster:** against opt17, ride +5% with fewer frames over 25 ms, colossus 3 +10%, colossus 13 +2%; PGO retrained. |
 | **0.79** | 🖼️ **Intel Arc A-series: black 3D models fixed** (#491). ⚙️ **F1 changes kept when playing through RecompLauncher** (#507). 🧰 Clear message when `boot.bin` cannot be written (#495). 📦 **Package from 149 to 95 MB** (minimal FFmpeg, no numpy). |
