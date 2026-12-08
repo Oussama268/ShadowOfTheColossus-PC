@@ -162,6 +162,13 @@ public:
     /// Otherwise (GPU data to flush, a range over two regions, a run cut by the region's end)
     /// MarkAheadAsCpuModified follows as it did, forward only. From ludoviciphilip's fork
     /// (commits 9cfcdf25, 2e8d8b19); SOTC_FUSE_WRITE_AHEAD=0 makes the callers pass write_ahead 0.
+    /// sotc: `backward` is only the caller's guess (one fault below the thread's previous one),
+    /// and it is believed only when the page just above the fault is not clean: a copy going
+    /// down has just written that page, while the head of a new forward copy or a block at a
+    /// lower address has a clean one above. A wrong guess must never cost the forward
+    /// write-ahead (one more fault) nor mark the clean pages below (an upload each). At the
+    /// region's end the page above is not known here: backward if there are clean pages below,
+    /// otherwise forward into the next region (nothing to mark there after a real downward copy).
     void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush, bool guest_fault = false,
                           u64 write_ahead = 0, bool backward = false) noexcept {
         SotcStats::mem_epoch.fetch_add(1, std::memory_order_relaxed); // reused binds
@@ -174,35 +181,47 @@ public:
             ((cpu_addr + size - 1) >> HIGHER_PAGE_BITS) == (cpu_addr >> HIGHER_PAGE_BITS);
         VAddr spill_addr = 0;
         u64 spill_bytes = 0;
+        // sotc: the page above the fault is known to be written (see above): no forward marks.
+        bool above_written = false;
         const auto check_modified = [this](RegionManager* manager, u64 offset, u64 len) {
             return readbacks_mode != GpuReadbacksMode::Disabled &&
                    manager->template IsRegionModified<Type::GPU>(offset, len);
         };
         IteratePages(cpu_addr, size,
                      [&should_flush, guest_fault, write_ahead, backward, single_region, &spill_addr,
-                      &spill_bytes, &check_modified](RegionManager* manager, u64 offset,
-                                                     u64 seg_size) {
+                      &spill_bytes, &above_written,
+                      &check_modified](RegionManager* manager, u64 offset, u64 seg_size) {
                          const auto bounds = manager->GetBounds(offset, seg_size);
                          manager->Lock(bounds);
                          if (guest_fault) {
                              manager->NoteGuestWriteFaultLocked(offset);
                          }
                          const bool modified = check_modified(manager, offset, seg_size);
+                         // sotc: CountCleanRunLocked is also 0 at the region's end, where it
+                         // says nothing about the page above: asked only below the end.
+                         const u64 fault_end = Common::AlignUp(offset + seg_size, BYTES_PER_PAGE);
+                         const bool at_region_end = fault_end >= HIGHER_PAGE_SIZE;
+                         if (backward && write_ahead > 0 && single_region && !at_region_end) {
+                             above_written =
+                                 manager->CountCleanRunLocked(fault_end, BYTES_PER_PAGE) == 0;
+                         }
                          if (!modified) {
                              u64 mark_offset = offset;
                              u64 mark_size = seg_size;
                              if (write_ahead > 0 && single_region) {
                                  const u64 page_start = Common::AlignDown(offset, BYTES_PER_PAGE);
-                                 const u64 next_off =
-                                     Common::AlignUp(offset + seg_size, BYTES_PER_PAGE);
-                                 if (backward) {
-                                     const u64 run = manager->CountCleanRunBackwardLocked(
-                                         page_start, write_ahead);
-                                     if (run > 0) {
-                                         mark_offset = page_start - run;
-                                         mark_size = next_off - mark_offset;
-                                     }
+                                 const u64 next_off = fault_end;
+                                 const u64 back_run =
+                                     backward && (above_written || at_region_end)
+                                         ? manager->CountCleanRunBackwardLocked(page_start,
+                                                                                write_ahead)
+                                         : 0;
+                                 if (back_run > 0) {
+                                     mark_offset = page_start - back_run;
+                                     mark_size = next_off - mark_offset;
                                  } else {
+                                     // sotc: also the wrong guesses and a backward run of
+                                     // nothing: the forward run as without `backward`.
                                      const u64 run =
                                          manager->CountCleanRunLocked(next_off, write_ahead);
                                      if (run > 0) {
@@ -223,13 +242,16 @@ public:
                      });
         if (should_flush) {
             on_flush();
-            if (write_ahead > 0 && !backward) {
+            // sotc: the same decision as the fused path, not `backward` alone.
+            if (write_ahead > 0 && !above_written) {
                 MarkAheadAsCpuModified(Common::AlignUp(cpu_addr + size, BYTES_PER_PAGE),
                                        write_ahead);
             }
         } else if (spill_bytes > 0) {
             MarkAheadAsCpuModified(spill_addr, spill_bytes);
-        } else if (!single_region && write_ahead > 0 && !backward) {
+        } else if (!single_region && write_ahead > 0) {
+            // sotc: a range over two regions has no backward path at all: forward, which marks
+            // nothing above a real downward copy (those pages are written already).
             MarkAheadAsCpuModified(Common::AlignUp(cpu_addr + size, BYTES_PER_PAGE), write_ahead);
         }
     }
